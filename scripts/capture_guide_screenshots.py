@@ -1,8 +1,8 @@
-"""Render the screenshots used by the user guide in web/ with invented data and no cluster.
+"""Render the screenshots used by the Klotse website with invented data and no cluster.
 
-Run from the checkout with: PYTHONPATH=src python scripts/capture_guide_screenshots.py [--theme NAME]
-The default theme (Harbour, dark) writes to web/screenshots/. --theme Daylight writes to
-web/screenshots/daylight/, which the guide shows in its light mode.
+Run from the checkout with PYTHONPATH=src and pass --output pointing to
+site/klotse/screenshots in kaliumsoft/website. --theme Daylight writes to the
+daylight/ subfolder, which the guide shows in its light mode.
 Qt renders offscreen; settings are kept in a temporary directory. The main window uses the
 fake service that the test suite uses (tests/test_app.py), so no cluster is needed.
 """
@@ -39,9 +39,6 @@ from klotse.ui.saved_forwards import SavedForwards
 from klotse_plugins.aws import AwsPlugin
 from klotse_plugins.aws.clusters import SOURCE as EKS
 from test_app import FakeService, open_active  # the test suite's fake cluster service
-
-OUTPUT = ROOT / "web" / "screenshots"
-
 
 def capture(app, widget, filename, width, height):
     widget.resize(width, height)
@@ -157,7 +154,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Render the user guide screenshots.")
     parser.add_argument("--theme", default=theme.DEFAULT.name, choices=[t.name for t in theme.BUILTIN],
                         help="built-in theme to render with (default: %(default)s)")
+    parser.add_argument("--output", type=Path, required=True, help="directory for the guide screenshots")
     args = parser.parse_args(argv)
+    OUTPUT = args.output
     chosen = next(t for t in theme.BUILTIN if t.name == args.theme)
     if chosen is not theme.DEFAULT:
         OUTPUT = OUTPUT / chosen.name.lower()
