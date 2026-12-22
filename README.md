@@ -72,8 +72,7 @@ kubeconfig and authentication helpers, so there is nothing to sign in to and no 
   shells in windows that can dock into Klotse. The embedded terminal uses bundled [xterm.js](https://xtermjs.org/)
   and QtWebEngine; an external terminal is used if it cannot start.
 
-A static user guide with screenshots is in [`web/`](https://github.com/mbartsch/klotse/blob/master/web/index.html):
-open `web/index.html` in a browser, or read the GitHub Pages site published from that folder.
+Read the [static user guide](https://kaliumsoft.dev/klotse/) or edit its [source in `kaliumsoft/website`](https://github.com/kaliumsoft/website/tree/main/site/klotse).
 
 ## Screenshots
 
