@@ -3,7 +3,16 @@
 A static user guide with screenshots. It is plain HTML and CSS, with no scripts and no build step.
 
 - `index.html`: the guide.
+- `developers.html`: plugins, versions and contributing.
+- `styles.css`: the styles of both pages.
+- `assets/`: the fonts (SIL Open Font License, texts beside them), the Klotse logo and the Kalium Software logo.
 - `screenshots/`: the pictures the guide uses. Their data is invented.
+
+## Brand
+
+The site follows the Kalium Software guidelines (`brand/guidelines.html` in https://github.com/kaliumsoft/website): lilac, cobalt, ink and mist as flat colours, Familjen Grotesk and Hanken Grotesk, and the spectrum strip above the footer. The dark mode is not in those guidelines; it uses the same colours on ink. Copy the fonts and the Kalium logo from that repository, and do not redraw them. The Klotse logo keeps its own colours.
+
+In the text, say what Klotse does and name its limits. Leave out superlatives and claims the source code cannot back.
 
 ## View it locally
 
@@ -11,7 +20,7 @@ Open `web/index.html` in a browser. Everything is relative, so it also works fro
 
 ## Publish
 
-Point GitHub Pages at the `web/` folder, or copy the folder to any static host. Nothing else is needed.
+Each push to `master` that changes `web/` publishes it to https://klotse.kaliumsoft.dev/ (`.github/workflows/pages.yml`).
 
 ## Regenerate the new screenshots
 
