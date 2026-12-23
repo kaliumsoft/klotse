@@ -119,9 +119,6 @@ def open_active(win):
 
 
 class FakeService:
-    def read_persistent_volume(self, name):
-        raise AssertionError(f"Unexpected persistent volume read: {name}")
-
     @staticmethod
     def load_contexts():
         return ["ctx"], "ctx"

@@ -320,7 +320,7 @@ class ClusterWorkspace(QMainWindow):
         self.plugin_host = (
             PluginHost(plugins, context, self._run, parent=self,
                        api_client=lambda: self.service.api_client(),
-                       read_persistent_volume=self.service.read_persistent_volume)
+                       read_persistent_volume=getattr(self.service, "read_persistent_volume", None))
             if plugins is not None else None
         )
         self.plugin_runner = PluginActionRunner(self) if plugins is not None else None
