@@ -272,9 +272,9 @@ def test_cluster_overview_uses_numeric_node_units_without_serializing(monkeypatc
     svc._core = SimpleNamespace(
         list_node=lambda **kw: SimpleNamespace(items=[node], metadata=None),
         list_namespace=lambda **kw: SimpleNamespace(items=[SimpleNamespace(metadata=SimpleNamespace(name='default'))], metadata=None))
-    svc._overview_pods = lambda **kw: (
+    svc._overview_pods = lambda namespace=None, include_namespace_counts=False: (
         {'pods': 3, 'running': 2, 'pending': 1, 'failed': 0}, {'pending': [], 'failed': []}, {})
-    svc._overview_events = lambda: ([], 4, [])
+    svc._overview_events = lambda namespace=None: ([], 4, [])
     monkeypatch.setattr(module, '_raw', lambda _: pytest.fail('Overview serialized a node manifest'))
     counts = svc.overview_cluster()['counts']
     assert counts['cpu'] == '1.5 cores' and counts['memory'] == '8.00 GiB'

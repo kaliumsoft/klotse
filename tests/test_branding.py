@@ -56,8 +56,8 @@ def test_png_is_preferred_and_a_corrupt_file_is_ignored(qtbot, assets):
 
 @pytest.mark.parametrize(("backend", "message"), [
     (None, None),
-    ("python", "Overview reads use Python."),
-    ("go-helper", "Go Overview reads enabled: Pods, events, namespaces, nodes, node metrics, workload counts."),
+    ("python", "Kubernetes reads and writes use Python."),
+    ("go-helper", "Go backend enabled: Kubernetes resources, metrics, logs and resource writes."),
 ])
 def test_startup_shows_a_splash_until_the_window_is_up(qtbot, monkeypatch, tmp_path, capsys, backend, message):
     import klotse.__main__ as entry
