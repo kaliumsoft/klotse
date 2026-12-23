@@ -1,7 +1,7 @@
 """Render the screenshots used by the Klotse website with invented data and no cluster.
 
 Run from the checkout with PYTHONPATH=src and pass --output pointing to
-site/klotse/screenshots in kaliumsoft/website. --theme Daylight writes to the
+site/klotse/screenshots in kaliumsoft/.github. --theme Daylight writes to the
 daylight/ subfolder, which the guide shows in its light mode.
 Qt renders offscreen; settings are kept in a temporary directory. The main window uses the
 fake service that the test suite uses (tests/test_app.py), so no cluster is needed.

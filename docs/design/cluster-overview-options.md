@@ -1,6 +1,6 @@
 # Optional All Clusters overview
 
-Design draft for [#531](https://github.com/mbartsch/klotse/issues/531).
+Design draft for [#531](https://github.com/kaliumsoft/klotse/issues/531).
 
 This is a design-only proposal. It does not change the existing per-cluster workspaces or add a new data-loading path yet.
 

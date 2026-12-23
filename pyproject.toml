@@ -29,10 +29,10 @@ dependencies = ["PySide6-Essentials>=6.6", "PySide6-Addons>=6.6", "PySide6-WebEn
     "urllib3>=2.8", "requests>=2.33", "idna>=3.15", "oauthlib>=4.0"]  # Addons = QtWebEngine, which runs the embedded terminal (xterm.js); pywinpty = its Windows pty
 
 [project.urls]
-Homepage = "https://github.com/mbartsch/klotse"
-Repository = "https://github.com/mbartsch/klotse"
-Issues = "https://github.com/mbartsch/klotse/issues"
-Releases = "https://github.com/mbartsch/klotse/releases"
+Homepage = "https://github.com/kaliumsoft/klotse"
+Repository = "https://github.com/kaliumsoft/klotse"
+Issues = "https://github.com/kaliumsoft/klotse/issues"
+Releases = "https://github.com/kaliumsoft/klotse/releases"
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-qt", "cryptography>=43"]

@@ -15,7 +15,7 @@ DESCRIPTION = ("Browse and manage clusters, workloads, nodes and custom resource
                "drain and scale actions. Built with Python, PySide6/Qt and the Kubernetes client; "
                "uses kubectl for shells and drain.")
 AUTHOR = "Marcelo H. Bartsch"
-REPO_URL = "https://github.com/mbartsch/klotse"
+REPO_URL = "https://github.com/kaliumsoft/klotse"
 LOGO_SIZE = 128
 LICENSE = "Apache License 2.0"  # keep in step with the LICENSE file and pyproject.toml
 LICENSE_URL = "https://www.apache.org/licenses/LICENSE-2.0"

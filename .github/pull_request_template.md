@@ -19,8 +19,8 @@
 ## Screenshots (UI changes only)
 
 <!-- Required for any change to what the app looks like. Embed before and after as images, pinned to the commit SHA:
-![Before](https://raw.githubusercontent.com/mbartsch/klotse/<commit-sha>/path/to/before.png)
-![After](https://raw.githubusercontent.com/mbartsch/klotse/<commit-sha>/path/to/after.png)
+![Before](https://raw.githubusercontent.com/kaliumsoft/klotse/<commit-sha>/path/to/before.png)
+![After](https://raw.githubusercontent.com/kaliumsoft/klotse/<commit-sha>/path/to/after.png)
 Delete this section if the change has no UI effect. -->
 
 ## Checklist
