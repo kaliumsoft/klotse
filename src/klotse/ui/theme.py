@@ -20,7 +20,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QPalette, QPen
 
 REQUIRED = ("bg", "base", "border", "text", "muted", "accent")
-OPTIONAL = ("accent_hi", "selected_row", "hover", "input_border", "warn", "warn_bg", "ok", "bad")  # left out: accent, accent, border, border/muted mix, amber, dark amber
+OPTIONAL = ("on_accent", "accent_hi", "selected_row", "hover", "input_border", "warn", "warn_bg", "ok", "bad")  # left out: white, accent, accent, border, border/muted mix, amber, dark amber
 COLOR_KEYS = REQUIRED + OPTIONAL
 DESCRIPTIONS = {
     "bg": "window, toolbars, tab bar, menus",
@@ -28,7 +28,8 @@ DESCRIPTIONS = {
     "border": "dividers, borders and buttons",
     "text": "normal text",
     "muted": "secondary text and headings",
-    "accent": "selection and filled controls (white text sits on it)",
+    "accent": "selection and filled controls",
+    "on_accent": "text on the accent colour",
     "accent_hi": "thin marks: active tab underline, focus ring",
     "selected_row": "selected table row",
     "hover": "hovered buttons and scroll bars",
@@ -64,6 +65,7 @@ class Theme:
     warn_bg: str = "#3a2c0f"
     ok: str = "#4cc38a"
     bad: str = "#ff7b72"
+    on_accent: str = "#ffffff"
     source: str = ""  # the file it was loaded from; empty for the built-in themes
 
 
@@ -74,15 +76,14 @@ def _mix(a, b, weight=0.5):
 
 CLASSIC = Theme("Classic", bg="#1e2127", base="#16181d", border="#2b2f38", text="#d7dae0", muted="#9aa3b2",
                 accent="#3474d7", accent_hi="#3d7eff", selected_row="#2b5099", hover="#394050", input_border=_mix("#2b2f38", "#9aa3b2"))
-# Neutrals tinted toward the logo's deep teal-navy, one teal accent from the uniform. Amber (#f5a524) is deliberately
-# not an accent: the app uses it for warnings (banners, hints, states).
-HARBOUR = Theme("Harbour", bg="#16232b", base="#101b22", border="#293b43", text="#e3eceb", muted="#91a5a8",
-                accent="#197f7d", accent_hi="#35b5b0", selected_row="#145450", hover="#263b42", input_border="#5b7279")
-# The light theme: paper-white lists on a cool grey window, the same teal accent (white text on it stays readable) and
-# a dark amber for warnings (the dark theme's bright amber would be unreadable on white).
-DAYLIGHT = Theme("Daylight", bg="#eef2f3", base="#ffffff", border="#d3dadd", text="#1d2a30", muted="#4f636b",
-                 accent="#197f7d", accent_hi="#197f7d", selected_row="#6aacaa", hover="#c2ccd0",
-                 input_border="#7d8c93", warn="#8a4b00", warn_bg="#fdf0d3", ok="#17794a", bad="#c4302b")
+# Kalium Software site/styles.css. Use mist for light lists and deepen the lilac
+# selection slightly so it stands out against the list and keeps ink text legible.
+HARBOUR = Theme("Harbour", bg="#17122b", base="#0e0a1d", border="#453b66", text="#efe4fc", muted="#b8afd1",
+                accent="#c9a4f4", on_accent="#17122b", accent_hi="#c9a4f4", selected_row="#5d5578",
+                hover="#2b2348", input_border="#8f86ad")
+DAYLIGHT = Theme("Daylight", bg="#e0cdf7", base="#efe4fc", border="#cdb9e6", text="#17122b", muted="#544e6b",
+                 accent="#2233a6", accent_hi="#2233a6", selected_row=_mix("#c9a4f4", "#2233a6", 0.15),
+                 hover="#c9a4f4", input_border="#544e6b", warn="#8a4b00", warn_bg="#fdf0d3", ok="#116339", bad="#a32221")
 BUILTIN = (HARBOUR, CLASSIC, DAYLIGHT)
 DEFAULT = HARBOUR
 
@@ -211,7 +212,7 @@ QTableView#resourceGrid {{ background: transparent; border: 0; }}
 QTableView#resourceGrid::item {{ background: {t.bg}; }}
 QTableView#resourceGrid::item:selected {{ background: {t.selected_row}; }}
 QTableView#resourceGrid::item:hover:!selected {{ background: {t.hover}; }}
-QPushButton#primaryAction {{ background: {t.accent}; color: white; }}
+QPushButton#primaryAction {{ background: {t.accent}; color: {t.on_accent}; }}
 QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 4px; }}
 QToolButton:hover {{ background: {t.hover}; }}
 QToolButton:focus {{ border-color: {t.accent_hi}; }}
@@ -244,9 +245,9 @@ QTreeView {{ background: {t.base}; border: 0; }}
 QTreeView::item {{ padding: 4px 3px; }}
 QTreeView:focus::item:selected, QTableView:focus::item:selected {{ border: 2px solid {t.accent_hi}; }}
 QTreeView::item:hover:!selected {{ background: {t.hover}; }}
-QTreeView::item:selected {{ background: {t.accent}; color: white; }}
+QTreeView::item:selected {{ background: {t.accent}; color: {t.on_accent}; }}
 QTreeView#navigator::item:selected, QTreeView#navigator::item:hover, QTreeView#navigator::item {{ background: transparent; }}
-QTreeView#navigator::item:selected {{ border: 0; }}
+QTreeView#navigator::item:selected {{ border: 0; color: {t.text}; }}
 QTreeView#navigator {{ background: transparent; selection-background-color: transparent; }}
 QTreeView#navigator:focus {{ border: 0; }}
 QTabWidget::pane {{ border: 0; border-top: 1px solid {t.border}; }}
@@ -262,20 +263,20 @@ QHeaderView::section {{ background: {t.bg}; color: {t.muted}; border: 0; border-
 QTableView {{ background: {t.base}; alternate-background-color: {t.bg}; gridline-color: transparent; border: 0; selection-background-color: {t.selected_row}; selection-color: {t.text}; }}
 QTableView::item {{ padding: 4px 7px; border-bottom: 1px solid {t.border}; }}
 QTableView::item:hover:!selected {{ background: {t.hover}; }}
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit, QDateTimeEdit, QPlainTextEdit {{ background: {t.base}; border: 1px solid {t.input_border}; border-radius: 6px; padding: 5px 8px; selection-background-color: {t.accent}; }}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit, QDateTimeEdit, QPlainTextEdit {{ background: {t.base}; border: 1px solid {t.input_border}; border-radius: 6px; padding: 5px 8px; selection-background-color: {t.accent}; selection-color: {t.on_accent}; }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QTimeEdit:focus, QDateTimeEdit:focus, QPlainTextEdit:focus {{ border-color: {t.accent_hi}; }}
 QComboBox::drop-down {{ border: 0; width: 22px; }}
-QComboBox QAbstractItemView {{ background: {t.base}; border: 1px solid {t.border}; selection-background-color: {t.selected_row}; padding: 4px; }}
+QComboBox QAbstractItemView {{ background: {t.base}; border: 1px solid {t.border}; selection-background-color: {t.selected_row}; selection-color: {t.text}; padding: 4px; }}
 QPlainTextEdit {{ border-radius: 0; }}
 QPlainTextEdit[readOnly="true"], QTextBrowser {{ border: 0; }}
 QPlainTextEdit[readOnly="true"]:focus, QTextBrowser:focus {{ border: 1px solid {t.accent_hi}; }}
 QPushButton {{ background: {t.border}; border: 1px solid transparent; border-radius: 6px; padding: 6px 12px; }}
 QPushButton:focus {{ border-color: {t.accent_hi}; }}
 QPushButton:hover {{ background: {t.hover}; border-color: {t.input_border}; }}
-QPushButton:pressed {{ background: {t.accent}; color: white; }}
+QPushButton:pressed {{ background: {t.accent}; color: {t.on_accent}; }}
 QPushButton:disabled {{ color: {t.muted}; background: {t.bg}; border-color: {t.border}; }}
-QPushButton:checked {{ background: {t.accent}; color: white; }}
-QPushButton:default {{ background: {t.accent}; color: white; }}
+QPushButton:checked {{ background: {t.accent}; color: {t.on_accent}; }}
+QPushButton:default {{ background: {t.accent}; color: {t.on_accent}; }}
 QPushButton:default:disabled {{ background: {t.bg}; color: {t.muted}; }}
 QCheckBox, QRadioButton {{ spacing: 7px; }}
 QGroupBox {{ border: 1px solid {t.border}; border-radius: 8px; margin-top: 10px; padding: 10px; }}
@@ -283,7 +284,7 @@ QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; color
 QToolTip {{ background: {t.bg}; color: {t.text}; border: 1px solid {t.input_border}; padding: 5px 7px; }}
 QMenu {{ background: {t.bg}; border: 1px solid {t.border}; padding: 5px; }}
 QMenu::item {{ padding: 6px 24px; border-radius: 4px; }}
-QMenu::item:selected {{ background: {t.accent}; color: white; }}
+QMenu::item:selected {{ background: {t.accent}; color: {t.on_accent}; }}
 QMenu::item:disabled {{ color: {t.muted}; }}
 QMenu::separator {{ height: 1px; background: {t.border}; margin: 5px 7px; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
@@ -327,7 +328,7 @@ def apply(app, t=None, font=None):
     for role, color in ((QPalette.Window, t.bg), (QPalette.WindowText, t.text), (QPalette.Base, t.base),
                         (QPalette.AlternateBase, t.bg), (QPalette.Text, t.text), (QPalette.Button, t.border),
                         (QPalette.ButtonText, t.text), (QPalette.ToolTipBase, t.bg), (QPalette.ToolTipText, t.text),
-                        (QPalette.Highlight, t.accent), (QPalette.HighlightedText, "#ffffff"),
+                        (QPalette.Highlight, t.accent), (QPalette.HighlightedText, t.on_accent),
                         (QPalette.PlaceholderText, t.muted)):
         pal.setColor(role, QColor(color))
     app.setPalette(pal)
