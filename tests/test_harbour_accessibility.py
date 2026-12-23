@@ -18,7 +18,7 @@ def test_harbour_text_and_control_contrast():
     t = theme.HARBOUR
     for fg, bg in [(t.text, t.base), (t.muted, t.base), (t.muted, t.bg),
                    (t.text, t.selected_row), (t.ok, t.bg), (t.bad, t.bg),
-                   (t.bad, t.base), (t.warn, t.bg), ("#ffffff", t.accent)]:
+                   (t.bad, t.base), (t.warn, t.bg), (t.on_accent, t.accent)]:
         assert contrast(fg, bg) >= 4.5, (fg, bg)
     for border, bg in [(t.input_border, t.base), (t.accent_hi, t.base)]:
         assert contrast(border, bg) >= 3, (border, bg)
