@@ -2,9 +2,9 @@
 
 This assessment protects the operator's credentials, local files and intended Kubernetes actions from malicious input. It is a
 repeatable offline assessment, not a certification, penetration test of a live cluster, or guarantee that every defect is found.
-Tracking: [security parent #490](https://github.com/mbartsch/klotse/issues/490), under
-[release requirements #218](https://github.com/mbartsch/klotse/issues/218); this assessment is
-[#489](https://github.com/mbartsch/klotse/issues/489). Undisclosed findings follow [SECURITY.md](SECURITY.md).
+Tracking: [security parent #490](https://github.com/kaliumsoft/klotse/issues/490), under
+[release requirements #218](https://github.com/kaliumsoft/klotse/issues/218); this assessment is
+[#489](https://github.com/kaliumsoft/klotse/issues/489). Undisclosed findings follow [SECURITY.md](SECURITY.md).
 
 ## Threats and boundaries
 

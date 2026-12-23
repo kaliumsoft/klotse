@@ -61,7 +61,7 @@ def test_the_help_menu_links_to_the_guide_and_to_issues(qtbot, tmp_path, monkeyp
     assert "Guide and README on GitHub" in texts and "Report a problem on GitHub…" in texts
     win.guide_action.trigger()
     win.report_action.trigger()
-    assert opened == ["https://github.com/mbartsch/klotse", "https://github.com/mbartsch/klotse/issues/new/choose"]
+    assert opened == ["https://github.com/kaliumsoft/klotse", "https://github.com/kaliumsoft/klotse/issues/new/choose"]
 def test_the_overview_scrolls_sideways_instead_of_clipping(qtbot, tmp_path):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QScrollArea

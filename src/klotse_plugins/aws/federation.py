@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from .safe import require_https
 
 ENDPOINTS = {False: "https://signin.aws.amazon.com/federation", True: "https://signin.amazonaws-us-gov.com/federation"}
-ISSUER = "https://github.com/mbartsch/klotse"  # where AWS sends the user when the console session expires
+ISSUER = "https://github.com/kaliumsoft/klotse"  # where AWS sends the user when the console session expires
 SESSION_NAME = "klotse-console"  # a role session / federated user name (2-32 characters)
 ALLOW_ALL = json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]})
 # A federation token can never do more than the IAM user can, so allow-all only means "whatever the user may do".

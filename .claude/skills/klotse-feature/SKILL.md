@@ -9,7 +9,7 @@ Use this skill for new Klotse features and reported problems. The default is to 
 
 ## Default: track, do not implement
 
-- Every feature request or problem report gets a GitHub issue (`mbartsch/klotse`). Creating the issue is always required, even when the request reads like a question or only mentions a change.
+- Every feature request or problem report gets a GitHub issue (`kaliumsoft/klotse`). Creating the issue is always required, even when the request reads like a question or only mentions a change.
 - Do not change code, branches, or PRs unless the user explicitly says to implement, fix, or work on it (for example "implement this", "fix it", "build it now"). A request to add or track something is not an instruction to implement it.
 - If a request is ambiguous about implementing, create the issue, say that no code was changed, and offer to implement.
 - A request that asks for both (for example "track it and implement it") gets both: the issue, then the change.
@@ -19,7 +19,7 @@ Use this skill for new Klotse features and reported problems. The default is to 
 - Reuse an existing issue when the same behavior is already tracked: search open issues first, then comment with the new details instead of duplicating.
 - Give each issue a clear title, the observed behavior or the requested behavior, the source location if known (file path and function), and the platform if it is platform-specific.
 - Labels: `enhancement` for features; `effort: small`, `effort: small-medium`, `effort: medium`, `effort: medium-large` or `effort: large` (see existing labels with `gh label list`). The effort label is optional; add one only when the size is clear.
-- Follow the user's active parent and milestone instructions. Verify them rather than assuming: the workflow has used parent #218 and milestones 1.0.0 and 1.1.0; check `gh api repos/mbartsch/klotse/milestones` before choosing one.
+- Follow the user's active parent and milestone instructions. Verify them rather than assuming: the workflow has used parent #218 and milestones 1.0.0 and 1.1.0; check `gh api repos/kaliumsoft/klotse/milestones` before choosing one.
 - Report the issue URL in the final message.
 
 ## When implementation is explicitly requested

@@ -52,7 +52,7 @@ See `scripts/release.py` for the rules and `.github/workflows/release.yml` for t
 
 ## Linux and PyPI (pipx)
 
-Linux is served by the Python package: `pipx install klotse` (or `pipx install git+https://github.com/mbartsch/klotse`
+Linux is served by the Python package: `pipx install klotse` (or `pipx install git+https://github.com/kaliumsoft/klotse`
 until it is on PyPI). It needs no packaging beyond `pyproject.toml`; AppImage, `.deb`, `.rpm`, Flatpak and Snap were
 considered and left out for now (see the note below). pipx installs a command but no launcher, so
 `klotse --install-desktop-entry` writes `~/.local/share/applications/klotse.desktop` and the icon (no root needed), and
@@ -74,7 +74,7 @@ Version 0.1.0 is already on PyPI. A published version can never be replaced, onl
 The workflow publishes with PyPI's *trusted publishing* (a short-lived token issued to the workflow, nothing stored in
 GitHub secrets). One-time setup:
 
-1. On pypi.org (account needed), add a **pending publisher** for the project name `klotse`: owner `mbartsch`,
+1. On pypi.org (account needed), add a **pending publisher** for the project name `klotse`: owner `kaliumsoft`,
    repository `klotse`, workflow `pypi.yml`, environment `pypi`. This also reserves the name when the first upload
    happens; the name was free when this was written, and nothing holds it until then.
 2. On GitHub, create the environments `pypi` (and `testpypi` for dry runs) under Settings → Environments, and add

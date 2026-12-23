@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mbartsch/klotse/master/src/klotse/assets/klotse_logo.png" alt="Klotse logo" width="200">
+  <img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/src/klotse/assets/klotse_logo.png" alt="Klotse logo" width="200">
 </p>
 
 # Klotse
@@ -11,7 +11,7 @@ Built with Python, PySide6 (Qt Widgets) and the official Kubernetes Python clien
 kubeconfig and authentication helpers, so there is nothing to sign in to and no server component.
 
 > **Status:** early. Automated tests cover the UI and service behavior with fake data; live-cluster
-> coverage varies by feature. See [LIVE_TESTING.md](https://github.com/mbartsch/klotse/blob/master/LIVE_TESTING.md)
+> coverage varies by feature. See [LIVE_TESTING.md](https://github.com/kaliumsoft/klotse/blob/master/LIVE_TESTING.md)
 > for what has been tried and what remains unverified. **View → Read-only mode** refuses changes per cluster.
 
 ## Features
@@ -65,14 +65,14 @@ kubeconfig and authentication helpers, so there is nothing to sign in to and no 
   details, on-demand and spot prices, and cluster cost estimates. Plugins are off until enabled in
   **Preferences → Plugins**; discovery reads JSON manifests without importing their Python code. Per-cluster settings,
   such as the AWS profile, are in the **Plugins** menu and a connected cluster's right-click menu. Write your own
-  Python plugin with a JSON manifest: see [PLUGINS.md](https://github.com/mbartsch/klotse/blob/master/PLUGINS.md).
+  Python plugin with a JSON manifest: see [PLUGINS.md](https://github.com/kaliumsoft/klotse/blob/master/PLUGINS.md).
 - **Preferences and terminals.** Choose a kubeconfig, built-in light or dark theme, or a custom INI theme;
   open the settings folder and choose a terminal. On macOS,
   choose Terminal or iTerm2. Opt into **Terminal → Open shells in → Inside Klotse** for pod shells, attach and node
   shells in windows that can dock into Klotse. The embedded terminal uses bundled [xterm.js](https://xtermjs.org/)
   and QtWebEngine; an external terminal is used if it cannot start.
 
-Read the [static user guide](https://kaliumsoft.dev/klotse/) or edit its [source in `kaliumsoft/website`](https://github.com/kaliumsoft/website/tree/main/site/klotse).
+Read the [static user guide](https://kaliumsoft.dev/klotse/) or edit its [source in `kaliumsoft/.github`](https://github.com/kaliumsoft/.github/tree/main/site/klotse).
 
 ## Screenshots
 
@@ -81,22 +81,22 @@ account was used. The charts contain generated samples, not a recording from met
 
 **Pod filters.** An expression such as `Restarts > 3` narrows the list to pods that need a closer look.
 
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/08-pods-filter-expression.png" alt="Pods table filtered by Restarts greater than 3, showing invented unhealthy and restarting pods">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/08-pods-filter-expression.png" alt="Pods table filtered by Restarts greater than 3, showing invented unhealthy and restarting pods">
 
 **Usage history.** CPU and memory charts show samples collected while the window is open, with request and limit
 reference lines. Real history can also come from Prometheus or VictoriaMetrics through the API server, or, when the API server cannot reach it, through a port-forward that Source… starts for you.
 
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/09-usage-history.png" alt="Usage history window with generated CPU and memory samples and resource reference lines">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/09-usage-history.png" alt="Usage history window with generated CPU and memory samples and resource reference lines">
 
 **Health check.** Findings name the affected object, explain the problem and suggest what to inspect. Checking
 reads manifests and changes nothing in the cluster.
 
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/10-health-check.png" alt="Health check with invented pod and workload findings, severity filters and advice">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/10-health-check.png" alt="Health check with invented pod and workload findings, severity filters and advice">
 
 **Preferences → Plugins.** Inspect a plugin's declared features and settings before enabling it. Discovery reads
 its JSON manifest; Python code loads only after enablement. Only enable plugins you trust.
 
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/11-preferences-plugin-manifest.png" alt="Current Plugins preferences page showing the bundled AWS plugin's manifest metadata and settings">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/11-preferences-plugin-manifest.png" alt="Current Plugins preferences page showing the bundled AWS plugin's manifest metadata and settings">
 
 <details>
 <summary>AWS plugin examples</summary>
@@ -106,17 +106,17 @@ is off until enabled in Preferences → Plugins.
 
 **Cluster Overview.** The plugin adds cost-per-hour, cost-per-month and priced-node cards.
 
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/01-overview-cost-cards.png" alt="Cluster Overview with invented AWS cost cards">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/01-overview-cost-cards.png" alt="Cluster Overview with invented AWS cost cards">
 
 **Nodes with plugin columns.** Instance IDs, types, AMIs and estimated prices alongside built-in node columns.
 
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/02-nodes-aws-columns.png" alt="Nodes list with invented AWS instance details and prices">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/02-nodes-aws-columns.png" alt="Nodes list with invented AWS instance details and prices">
 
 **Node actions and per-cluster settings.** The plugin's node submenu includes instance and console actions.
 A connected cluster's right-click menu in the cluster list opens its Cloud settings: the cloud, detected from the kubeconfig or chosen, and that cloud's settings for the cluster.
 
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/06-node-right-click-aws-actions.png" alt="Node context menu with the AWS plugin actions">
-<img src="https://raw.githubusercontent.com/mbartsch/klotse/master/screens/05-cluster-settings-dialog.png" alt="Cloud settings for one invented EKS cluster: Auto detects AWS and shows the AWS settings">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/06-node-right-click-aws-actions.png" alt="Node context menu with the AWS plugin actions">
+<img src="https://raw.githubusercontent.com/kaliumsoft/klotse/master/screens/05-cluster-settings-dialog.png" alt="Cloud settings for one invented EKS cluster: Auto detects AWS and shows the AWS settings">
 
 </details>
 
@@ -132,7 +132,7 @@ A connected cluster's right-click menu in the cluster list opens its Cloud setti
 ## Install
 
 Native packages are built for Windows (an installer and a portable `.zip`) and macOS (a `.dmg` for Apple Silicon and
-one for Intel). Downloads are on the project's [Releases](https://github.com/mbartsch/klotse/releases) page, with
+one for Intel). Downloads are on the project's [Releases](https://github.com/kaliumsoft/klotse/releases) page, with
 a `SHA256SUMS.txt` to check the downloads against. You can also run Klotse from source (below) or build the packages
 yourself (see [Development](#development)).
 
@@ -154,7 +154,7 @@ dependencies in their own environment and puts a `klotse` command on your `PATH`
 ```sh
 pipx install klotse                                # released version from PyPI
 # Or install the current development version:
-pipx install git+https://github.com/mbartsch/klotse
+pipx install git+https://github.com/kaliumsoft/klotse
 klotse --install-desktop-entry                        # optional, Linux: add Klotse to the application menu
 ```
 
@@ -253,7 +253,7 @@ differ between operating systems. The older AWS examples are retained separately
 After all tests pass the pytest process can still exit non-zero (a crash during Qt teardown in some test orders).
 This is a known, unresolved issue that predates recent work, so check the pass count and the exit status separately.
 
-To build the native packages (details, signing and releases in [`packaging/README.md`](https://github.com/mbartsch/klotse/blob/master/packaging/README.md)):
+To build the native packages (details, signing and releases in [`packaging/README.md`](https://github.com/kaliumsoft/klotse/blob/master/packaging/README.md)):
 
 ```sh
 powershell -ExecutionPolicy Bypass -File packaging\windows\build.ps1   # Windows: zip, plus installer if Inno Setup is installed
@@ -263,7 +263,7 @@ packaging/macos/build.sh                                               # macOS: 
 A packaged app can check itself: `Klotse --version` and `Klotse --self-test [REPORT_FILE]`. GitHub Actions builds
 the native packages on a version tag (made by the Release workflow) or on demand; tagged builds draft a release.
 
-[`AGENTS.md`](https://github.com/mbartsch/klotse/blob/master/AGENTS.md) documents the architecture, file map and behavior to preserve; read it before larger
+[`AGENTS.md`](https://github.com/kaliumsoft/klotse/blob/master/AGENTS.md) documents the architecture, file map and behavior to preserve; read it before larger
 changes. Work goes through pull requests from a branch; do not commit to `master` directly.
 
 ## Roadmap
@@ -273,11 +273,11 @@ point. Nothing is decided and there is no timeline; the Python version is the on
 
 ## License
 
-Klotse is released under the [Apache License 2.0](https://github.com/mbartsch/klotse/blob/master/LICENSE).
+Klotse is released under the [Apache License 2.0](https://github.com/kaliumsoft/klotse/blob/master/LICENSE).
 
 Kubernetes is a registered trademark of The Linux Foundation. Klotse is an independent project and is not
 affiliated with or endorsed by The Linux Foundation or the Kubernetes project.
 
 ## Author
 
-Marcelo H. Bartsch · https://github.com/mbartsch/klotse
+Marcelo H. Bartsch · https://github.com/kaliumsoft/klotse
