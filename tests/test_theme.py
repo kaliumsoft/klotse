@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QSettings
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtGui import QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication, QLabel, QMainWindow, QPlainTextEdit, QPushButton
 
 from klotse.ui import theme
@@ -117,12 +117,13 @@ def test_choice_is_saved_and_a_vanished_theme_falls_back(tmp_path):
 def test_apply_switches_palette_style_sheet_and_the_constants_views_read(qtbot):
     app = QApplication.instance()
     theme.apply(app, CLASSIC)
-    assert theme.ACCENT == "#3474d7" and CLASSIC.accent in app.styleSheet() and "#197f7d" not in app.styleSheet()
+    assert theme.ACCENT == "#3474d7" and CLASSIC.accent in app.styleSheet() and "#c9a4f4" not in app.styleSheet()
     label = QLabel("x")
     qtbot.addWidget(label)
     theme.muted(label)
     theme.apply(app, HARBOUR)
-    assert theme.ACCENT == "#197f7d" and theme.MUTED == HARBOUR.muted and HARBOUR.accent in app.styleSheet()
+    assert theme.ACCENT == "#c9a4f4" and theme.MUTED == HARBOUR.muted and HARBOUR.accent in app.styleSheet()
+    assert app.palette().color(QPalette.HighlightedText).name() == "#17122b"
     assert label.palette().color(label.foregroundRole()).name() == HARBOUR.muted  # a muted label follows at once
     assert theme.current is HARBOUR
 
@@ -220,7 +221,7 @@ def test_built_in_theme_controls_and_filled_actions_meet_contrast_targets():
     # WCAG 1.4.11: the edge of a control needs 3:1 against what is behind it; text on the accent needs 4.5:1
     for t in theme.BUILTIN:
         assert _ratio(t.input_border, t.base) >= 3.0, t.name
-        assert _ratio("#ffffff", t.accent) >= 4.5, t.name
+        assert _ratio(t.on_accent, t.accent) >= 4.5, t.name
 
 
 def test_input_border_is_used_for_text_boxes_and_can_be_set_in_a_file():

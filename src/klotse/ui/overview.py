@@ -172,7 +172,7 @@ def switch_button_style():
     """Dashboard / Workloads switch: both are framed buttons; the view in front is filled with the accent colour."""
     return (f"QPushButton {{ border: 1px solid {theme.BORDER}; border-radius: 4px; background: {theme.BASE}; color: {theme.TEXT}; "
             f"padding: 5px 10px; }} QPushButton:hover {{ background: {theme.HOVER}; }} "
-            f"QPushButton:checked {{ background: {theme.ACCENT}; border-color: {theme.ACCENT}; color: white; }}")
+            f"QPushButton:checked {{ background: {theme.ACCENT}; border-color: {theme.ACCENT}; color: {theme.current.on_accent}; }}")
 
 
 class OverviewView(QWidget):
