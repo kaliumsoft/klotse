@@ -1,5 +1,7 @@
 # Klotse project guide
 
+Harbour and Daylight use the Kalium Software website palette. Use theme.current.on_accent for text on accent fills.
+
 Applies to the repository rooted here. It records the current implementation and working conventions; verify details against source when changing them. The previous long version (per-feature verification notes, measurements) is in git history.
 
 ## Where the detail lives

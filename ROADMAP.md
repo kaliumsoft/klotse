@@ -1,5 +1,7 @@
 # Klotse roadmap
 
+Harbour and Daylight now share the Kalium Software website colours. Classic remains available.
+
 Features other Kubernetes desktop tools have and Klotse does not yet. Items marked **done** are merged; the others are not implemented. The list comes from comparing Klotse's source with Aptakube, Headlamp, Lens/Freelens and k9s (the first two from their public pages and release notes, the last two from memory, not re-checked). Each item is tracked as a GitHub issue labelled `enhancement` and is meant to be done gradually, one pull request each.
 
 UX follow-up #774 adds persisted application font family and point-size controls to Preferences; implementation is pending merge.
