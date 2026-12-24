@@ -57,8 +57,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, arch: arm64 }          # Apple Silicon (macos-14 is not served: the job was cancelled before it started)
-          - { os: macos-15-intel, arch: x86_64 }   # Intel
+          - { os: blacksmith-6vcpu-macos-26, arch: arm64 }
+          - { os: blacksmith-6vcpu-macos-15, arch: x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -74,7 +74,16 @@ jobs:
           python-version: "3.12"
       - name: Build (app + dmg, self-tested)
         # Without signing secrets the app is ad-hoc signed only; see packaging/README.md for Developer ID and notarization.
-        run: bash packaging/macos/build.sh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          GOARCH: ${{ matrix.arch == 'x86_64' && 'amd64' || 'arm64' }}
+        run: |
+          # Both runners are Apple Silicon. Run the entire Intel build under Rosetta.
+          arch -"$TARGET_ARCH" python3 -c 'import os, platform; assert platform.machine() == os.environ["TARGET_ARCH"]'
+          arch -"$TARGET_ARCH" /bin/bash packaging/macos/build.sh
+          lipo -verify_arch "$TARGET_ARCH" dist/Klotse.app/Contents/MacOS/Klotse
+          lipo -verify_arch "$TARGET_ARCH" build/go-backend/klotse-overview-backend
+          test -s dist/Klotse-*-macos-"$TARGET_ARCH".dmg
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: macos-${{ matrix.arch }}
