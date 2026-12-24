@@ -29,7 +29,7 @@ macOS:
 packaging/macos/build.sh
 ```
 
-Build on each kind of Mac you want to support: an Apple Silicon Mac makes `arm64`, an Intel Mac makes `x86_64`.
+CI uses Blacksmith Apple Silicon runners. It builds `arm64` on macOS 26 and runs the `x86_64` build and self-test under Rosetta on macOS 15. Use a separate `.venv-build` for each architecture.
 
 Both scripts finish by running the packaged app's own self-test (below), and fail if it does not pass.
 The plugin check first discovers the bundled JSON manifests, then explicitly enables and validates each bundled
