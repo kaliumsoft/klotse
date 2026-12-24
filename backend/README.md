@@ -28,6 +28,19 @@ Look for `go:overview.pods`, `go:overview.namespaces`, `go:overview.nodes`, `go:
 
 Compare the displayed counts, maximum `gui_lag`, and time to the first usable Overview. The timing log's `rss_bytes` samples the Python process. To measure combined resident memory, sample both processes at the same time and add their RSS values. On macOS or Linux, `ps -axo pid,ppid,rss,command` shows RSS in KiB. Match the backend's parent PID to Klotse.
 
+## Find reads and writes that still fall back to Python
+
+```sh
+KLOTSE_TIMINGS=1 KLOTSE_GO_STRICT=1 ./run.sh
+grep '"go-fallback"' timings.log
+```
+
+`timings.log` is next to the settings file. Each entry names the read or write, the cluster, the error type and the HTTP status, never the error text. The timing log records these entries with strict mode off too.
+
+Strict mode is on when `KLOTSE_GO_STRICT` is set to anything but an empty string or `0`. A Go failure then reaches the caller and is not repeated through Python. A watch stays on Go and tries again every 5 seconds.
+
+Strict mode still uses Python when an application proxy is configured (entry `app-proxy`), for a watch of a list that Go cannot watch (`go:watch.target`), and for the operations that have no Go path yet: dry run in Review changes, Disable/Enable, HPA bounds, generated names and Pod delete without a UID. A 403 or 404 status in an entry is normally the cluster's own answer, not a helper bug.
+
 ## Offline integration check
 
 ```sh

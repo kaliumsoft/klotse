@@ -338,10 +338,20 @@ class KubeService:
             return None
         return backend
 
+    def _go_failed(self, label, error=None, cluster=None):
+        """Record in the timing log that Python takes over from the Go helper; True in strict mode (`KLOTSE_GO_STRICT`), when the
+        caller must raise instead. Never the error's text: server messages hold object names."""
+        strict = os.environ.get("KLOTSE_GO_STRICT", "") not in ("", "0")
+        timings.record("go-fallback", label, 0.0, cluster=cluster or getattr(self, "_overview_context", None),
+                       error=None if error is None else type(error).__name__, status=getattr(error, "status", None),
+                       strict=strict or None)
+        return strict
+
     def _ask_go(self, call, kind=None, label=None, *, then=None, fallback=True, api_raises=True):
         """(True, the answer of `call(helper)`, passed through `then`), asked in one of the cluster's request slots and timed as
         `kind`/`label`; (False, None) when the Python client has to do it. `api_raises` says which ApiExceptions reach the caller
-        instead: True all, False none, or a tuple of statuses. With `fallback=False` every failure reaches the caller."""
+        instead: True all, False none, or a tuple of statuses. With `fallback=False` every failure reaches the caller, and so does every
+        failure in strict mode (see `_go_failed`)."""
         backend = self._go_backend()
         if backend is None:
             return False, None
@@ -354,6 +364,8 @@ class KubeService:
             # `fallback=False` is for writes that must not be sent twice: a lost answer does not mean that nothing happened, so a
             # second request through Python could create a second object or start a second rollout.
             if not fallback or (isinstance(error, ApiException) and (api_raises is True or error.status in (api_raises or ()))):
+                raise
+            if self._go_failed(label, error):
                 raise
         return False, None
 
@@ -418,7 +430,7 @@ class KubeService:
         def page(**options):
             answered, found = self._ask_go(lambda go: go.pod_page(
                 self.kubeconfig, self._overview_context, namespace, options["limit"], self._overview_exec_env, options["_continue"], {}),
-                api_raises=False)
+                api_raises=False, label="go:pods.raw")
             return found if answered else reader(*args, **options)
 
         return self._raw_items(page, log=log)
@@ -541,14 +553,17 @@ class KubeService:
         api.set_default_header("Accept-Encoding", "gzip")
         core = client.CoreV1Api(api)
         go_discovered = False
+        if self.proxy and getattr(self.overview_backend, "executable", None):
+            self._go_failed("app-proxy", cluster=context)  # a known gap, not a failure: never raises, in strict mode neither
         backend = self._go_backend()
         if backend is not None:
             try:
                 with backend.slot(context) as wait, timings.timed("connect", "go:api-discovery", cluster=context, wait=wait):
                     backend.discovery(self.kubeconfig, context, variables or {}, "", "v1")
                 go_discovered = True
-            except (ApiException, *_GO_FAILURES):
-                pass
+            except (ApiException, *_GO_FAILURES) as error:
+                if self._go_failed("go:api-discovery", error, context):
+                    raise
         if not go_discovered:
             try:
                 core.get_api_resources(_request_timeout=10)  # fail fast on bad creds/unreachable
@@ -576,8 +591,9 @@ class KubeService:
                 if e.status == 401:
                     unauthenticated(e)
                 checked_by_go = True
-            except _GO_FAILURES:
-                pass
+            except _GO_FAILURES as error:
+                if self._go_failed("go:credentials-review", error, context):
+                    raise
         if not checked_by_go:
             try:
                 client.AuthorizationV1Api(api).create_self_subject_access_review(
@@ -995,15 +1011,21 @@ class KubeService:
                                                       timestamps=timestamps, previous=previous,
                                                       _preload_content=False, **extra)
 
+        def fallback(error):
+            if self._go_failed("go:pod-log-stream", error):
+                raise error
+            return python_stream()
+
         backend = self._go_backend()
         if backend is not None:
             try:
                 return backend.pod_log_stream(self.kubeconfig, self._overview_context, self._overview_exec_env,
                                               namespace, pod, container, tail, timestamps, previous,
                                               int(since_seconds) if since_seconds else None, follow and not previous,
-                                              fallback=python_stream)
-            except (ApiException, *_GO_FAILURES):
-                pass
+                                              fallback=fallback)
+            except (ApiException, *_GO_FAILURES) as error:
+                if self._go_failed("go:pod-log-stream", error):
+                    raise
         return python_stream()
 
     @mutating
@@ -1137,7 +1159,7 @@ class KubeService:
             return go.metadata_page(self.kubeconfig, self._overview_context, namespace, search.PAGE_LIMIT, self._overview_exec_env,
                                     group, plural, token, options.get("label_selector", ""))
 
-        return self._ask_go(ask, api_raises=False)[1]
+        return self._ask_go(ask, api_raises=False, label="go:search.metadata")[1]
 
     def search_objects(self, text, namespace=None, cancel=None, limit=search.HIT_LIMIT):
         """Find objects by name, label, kind or namespace across the common kinds (see `k8s/search.py` for the query words).
@@ -1501,6 +1523,8 @@ class KubeService:
         backend = self._go_backend()
         target = self._go_watch_target(fn, args) if backend is not None else None
         if target is None:
+            if backend is not None:
+                self._go_failed("go:watch.target")  # Go has no watch for this list: Python in strict mode too
             return self.watch_changes(fn, args, stop, timeout)
         group, version, plural, namespace = target
 
@@ -1508,7 +1532,8 @@ class KubeService:
             return backend.watch(self.kubeconfig, self._overview_context, namespace, self._overview_exec_env,
                                  group, version, plural, resource_version, seconds)
 
-        return self.watch_changes(fn, args, stop, timeout, go_watch=watch_go)
+        return self.watch_changes(fn, args, stop, timeout, go_watch=watch_go,
+                                  go_failed=lambda error: self._go_failed("go:watch", error))
 
     def _go_watch_target(self, fn, args):
         api = getattr(fn, "__self__", None)
@@ -1549,7 +1574,7 @@ class KubeService:
         return groups[api_key], {"autoscaling": "v2"}.get(api_key, "v1"), plural, namespace
 
     @staticmethod
-    def watch_changes(fn, args, stop, timeout=20, *, go_watch=None):
+    def watch_changes(fn, args, stop, timeout=20, *, go_watch=None, go_failed=None):
         """Yield one item per change event of fn(*args) until `stop` is set. Starts from the current list
         version, resumes after each server-side timeout, and restarts from a fresh version after a 410 Gone."""
         if go_watch is not None:
@@ -1557,9 +1582,14 @@ class KubeService:
             while not stop.is_set():
                 try:
                     event = go_watch(version, timeout)
-                except Exception:
+                except Exception as error:
                     if stop.is_set():
                         return
+                    if go_failed is not None and go_failed(error):  # strict mode: stay on Go; raising would end the watcher thread
+                        if stop.wait(5):
+                            return
+                        version = None
+                        continue
                     yield from KubeService.watch_changes(fn, args, stop, timeout)
                     return
                 if stop.is_set():
@@ -1744,8 +1774,11 @@ class KubeService:
                 return backend.prometheus_get(
                     self.kubeconfig, self._overview_context, self._overview_exec_env, "api", path, timeout,
                 )
-            except (ApiException, *_GO_FAILURES):
-                pass
+            except (ApiException, *_GO_FAILURES) as error:
+                if self._go_failed("go:prometheus", error):
+                    if isinstance(error, ApiException):
+                        raise
+                    raise prometheus.PrometheusError(f"the Go helper could not query the source: {error}") from error
         if ref.get("url"):
             return self._direct_get(ref, path, timeout)
         port = ref.get("local_port")
@@ -2079,7 +2112,7 @@ class KubeService:
             if use_go:  # once the helper failed or is not in use, the remaining pages are read by Python
                 use_go, table = self._ask_go(lambda go: go.table_page(
                     self.kubeconfig, self._overview_context, namespace, limit, self._overview_exec_env, parts[-1],
-                    {k: v for k, v in query.items() if k != "limit"}, group, version), api_raises=False)
+                    {k: v for k, v in query.items() if k != "limit"}, group, version), api_raises=False, label="go:table.page")
             if table is None:
                 response = api.rest_client.request("GET", f"{cfg.host}{path}?{urlencode(query)}", headers=headers, _request_timeout=60)
                 data = response.data if getattr(response, "data", None) is not None else response.read()
@@ -2744,7 +2777,9 @@ class KubeService:
         if self._go_backend() is not None:
             try:
                 counts, lists, _ = self._cluster_overview_pods(namespace)
-            except (ApiException, *_GO_FAILURES):
+            except (ApiException, *_GO_FAILURES) as error:
+                if self._go_failed("go:overview.pods", error):
+                    raise
                 counts, lists = self._overview_pods(namespace)
         else:
             counts, lists = self._overview_pods(namespace)
