@@ -19,6 +19,8 @@ from kubernetes.client.exceptions import ApiException
 PER_CLUSTER = 2  # requests one cluster may have in the Go child at once
 TOTAL = 8  # requests all clusters together may have there; backend/main.go maxConcurrent must match
 MAX_REQUEST = 8 << 20  # bytes in one request line; backend/main.go maxRequest must match
+PAGED = ("resource-list", "nodes", "pod-page", "resource-table")  # the helper may reduce their page size
+PAGE_SIZES = 256  # reduced page sizes remembered; abandoned lists leave theirs behind
 
 
 def _api_error(response, reason):
@@ -109,6 +111,7 @@ class OverviewBackend:
         self.slots = Semaphore(TOTAL)
         self._cluster_slots = {}
         self._proxies = {}
+        self._page_sizes = {}  # continue token -> the reduced page size of that list
         self._lock = Lock()
         self._write_lock = Lock()
         self._pending = {}
@@ -184,7 +187,7 @@ class OverviewBackend:
         return self._request(kubeconfig, context, None, page_size, exec_env, resource="namespaces")["namespaces"]
 
     def nodes(self, kubeconfig, context, page_size, exec_env):
-        return self._request(kubeconfig, context, None, page_size, exec_env, resource="nodes")["nodes"]
+        return self._all_parts("nodes", kubeconfig, context, None, page_size, exec_env, resource="nodes")
 
     def cordon_node(self, kubeconfig, context, exec_env, name, unschedulable):
         self._request(kubeconfig, context, None, 1, exec_env, resource="node-cordon",
@@ -273,10 +276,10 @@ class OverviewBackend:
 
     def resources(self, kubeconfig, context, namespace, page_size, exec_env, group, version, plural,
                   label_selector, field_selector, *, metadata_only=False, max_items=0):
-        return self._request(kubeconfig, context, namespace, page_size, exec_env, resource="resource-list",
-                             group=group, apiVersion=version, plural=plural,
-                             labelSelector=label_selector or "", fieldSelector=field_selector or "",
-                             metadataOnly=metadata_only, maxItems=max_items)["items"]
+        return self._all_parts("items", kubeconfig, context, namespace, page_size, exec_env, resource="resource-list",
+                               group=group, apiVersion=version, plural=plural,
+                               labelSelector=label_selector or "", fieldSelector=field_selector or "",
+                               metadataOnly=metadata_only, max_items=max_items)
 
     def resource(self, kubeconfig, context, namespace, exec_env, group, version, plural, name):
         return self._request(kubeconfig, context, namespace, 1, exec_env, resource="resource-get",
@@ -369,6 +372,17 @@ class OverviewBackend:
                                  prometheusProxy=proxy, prometheusProxySet=proxy_set, prometheusUseProxy=use_proxy)
         return response["text"]
 
+    def _all_parts(self, key, kubeconfig, context, namespace, page_size, exec_env, *, max_items=0, **fields):
+        """The `key` list of a request the helper answers in parts, joined. A failed part fails the call: never a short list."""
+        items, token = [], ""
+        while True:
+            response = self._request(kubeconfig, context, namespace, page_size, exec_env, **fields,
+                                     maxItems=max_items and max_items - len(items), **{"continue": token})
+            items += response[key]
+            token = response.get("continue")
+            if not token or (max_items and len(items) >= max_items):
+                return items
+
     def _request(self, kubeconfig, context, namespace, page_size, exec_env, *, resource, warnings_only=False, **fields):
         pending = Future()
         with self._lock:
@@ -376,6 +390,8 @@ class OverviewBackend:
                 raise RuntimeError("The Go overview process is unavailable")
             process = self._process or self._start()
             request_id = next(self._ids)
+            asked = page_size  # the rest of a list of large objects keeps its reduced size
+            page_size = min(page_size, self._page_sizes.pop(fields.get("continue"), page_size))
             request = json.dumps({
                 "version": 1, "id": request_id, "kubeconfig": kubeconfig or "", "context": context,
                 "namespace": namespace or "", "pageSize": page_size, "execEnv": exec_env,
@@ -405,7 +421,17 @@ class OverviewBackend:
             raise _api_error(response, response["error"])
         if error := response.get("error"):
             raise RuntimeError(error)
+        if resource in PAGED:
+            self._keep_page_size(response, asked, response.get("pageSize") or page_size)
         return response
+
+    def _keep_page_size(self, response, asked, used):
+        token = response.get("continue") or ((response.get("object") or {}).get("metadata") or {}).get("continue")
+        if token and used < asked:
+            with self._lock:
+                if len(self._page_sizes) >= PAGE_SIZES:
+                    self._page_sizes.clear()
+                self._page_sizes[token] = used
 
     def close(self):
         with self._lock:

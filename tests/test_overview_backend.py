@@ -930,3 +930,118 @@ def test_go_connects_through_the_app_proxy_and_says_why_a_sign_in_failed(tmp_pat
             backend.close()
             server.shutdown()
             thread.join()
+
+
+def answering(*answers):
+    """An OverviewBackend with a fake helper process that gives `answers` in turn, and what each request asked for."""
+    backend = OverviewBackend("helper")
+    asked = []
+
+    def write(line):
+        request = json.loads(line)
+        asked.append((request["pageSize"], request.get("continue", ""), request.get("maxItems", 0)))
+        backend._pending.pop(request["id"]).set_result(answers[len(asked) - 1])
+
+    backend._process = Mock(stdin=Mock(write=write))
+    return backend, asked
+
+
+def list_configmaps(backend, **options):
+    return backend.resources("kubeconfig", "fake", None, 500, {}, "", "v1", "configmaps", None, None, **options)
+
+
+def test_list_parts_are_joined():
+    parts = [{"items": [1, 2], "continue": "b", "pageSize": 2}, {"items": [3], "continue": "c"}, {"items": [4]}]
+    backend, asked = answering(*parts)
+    assert list_configmaps(backend) == [1, 2, 3, 4]
+    assert asked == [(500, "", 0), (2, "b", 0), (2, "c", 0)]  # the reduced page size stays
+    backend, asked = answering({"nodes": ["a"], "continue": "b", "pageSize": 100}, {"nodes": ["b"]})
+    assert backend.nodes("kubeconfig", "fake", 500, {}) == ["a", "b"]
+    assert asked == [(500, "", 0), (100, "b", 0)]
+
+
+def test_list_parts_stop_at_max_items():
+    backend, asked = answering({"items": [1, 2], "continue": "b"}, {"items": [3], "continue": "c"})
+    assert list_configmaps(backend, max_items=3) == [1, 2, 3]
+    assert [(token, most) for _, token, most in asked] == [("", 3), ("b", 1)]
+
+
+def test_a_failed_list_part_fails_the_call():
+    backend, _ = answering({"items": [1], "continue": "b"}, {"status": 410, "error": "expired"})
+    with pytest.raises(client.ApiException):
+        list_configmaps(backend)
+
+
+@pytest.mark.parametrize("read", [
+    lambda backend, token: backend.pod_page("kubeconfig", "fake", None, 2000, {}, token, {}),
+    lambda backend, token: backend.table_page("kubeconfig", "fake", None, 2000, {}, "pods", {"continue": token} if token else {}),
+], ids=["pods", "table"])
+def test_a_reduced_page_size_stays_for_the_rest_of_that_list_only(read):
+    def page(token, **reduced):
+        return {"object": {"metadata": {"continue": token} if token else {}}, **reduced}
+
+    # The helper reports a size only when it had to reduce the one it was asked for.
+    backend, asked = answering(page("b", pageSize=500), page("c"), page(None), page(None))
+    token = None
+    for _ in range(3):
+        token = read(backend, token)["metadata"].get("continue")
+    read(backend, None)  # a new list
+    assert [size for size, _, _ in asked] == [2000, 500, 500, 2000]
+    assert not backend._page_sizes
+
+
+def test_reduced_page_sizes_of_abandoned_lists_do_not_pile_up():
+    answers = [{"items": [], "continue": str(i), "pageSize": 1} for i in range(overview_backend.PAGE_SIZES + 1)]
+    backend, _ = answering(*answers)
+    for _ in answers:
+        backend.metadata_page("kubeconfig", "fake", None, 500, {}, "", "configmaps", None, "")
+    assert len(backend._page_sizes) == 1
+
+
+@pytest.mark.skipif(not os.environ.get("KLOTSE_TEST_GO_BACKEND"), reason="build the optional Go backend first")
+def test_go_lists_more_than_one_response_line_holds(tmp_path, monkeypatch):
+    names = [f"big-{i:04}" for i in range(2200)]
+    padding = "a" * (16 << 10)  # 35 MiB together; one response line may hold 32 MiB
+    tokens = []
+
+    class API(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            options = parse_qs(urlsplit(self.path).query)
+            start, limit = int(options.get("continue", ["0"])[0]), int(options["limit"][0])
+            tokens.append(start)
+            body = json.dumps({
+                "apiVersion": "v1", "kind": "ConfigMapList",
+                "metadata": {"continue": str(start + limit)} if start + limit < len(names) else {},
+                "items": [{"metadata": {"name": name, "namespace": "demo"}, "data": {"a": padding}}
+                          for name in names[start:start + limit]],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    monkeypatch.setenv("KLOTSE_GO_STRICT", "1")  # no fallback to the Python client
+    with ThreadingHTTPServer(("127.0.0.1", 0), API) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        backend = OverviewBackend(os.environ["KLOTSE_TEST_GO_BACKEND"])
+        try:
+            kubeconfig = tmp_path / "synthetic.yml"
+            kubeconfig.write_text(yaml.safe_dump({
+                "apiVersion": "v1", "kind": "Config", "current-context": "fake",
+                "contexts": [{"name": "fake", "context": {"cluster": "fake"}}],
+                "clusters": [{"name": "fake", "cluster": {"server": f"http://127.0.0.1:{server.server_port}"}}],
+            }))
+            service = KubeService(str(kubeconfig), overview_backend=backend)
+            service._api_client = client.ApiClient()
+            service._overview_context, service._overview_exec_env = "fake", {}
+            assert [row.name for row in service.list_resource("configmaps")] == names
+            assert tokens == list(range(0, len(names), 500))  # every page read once, by the helper
+        finally:
+            backend.close()
+            server.shutdown()
+            thread.join()
