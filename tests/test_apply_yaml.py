@@ -42,6 +42,24 @@ def test_problems_say_where_and_why(text, message):
         parse_documents(text)
 
 
+@pytest.mark.parametrize("data, line", [
+    ("data:\n  L: debug\n  L: error\n", 7),
+    ("data:\n  a: {b: [{c: 1, c: 2}]}\n", 6),
+    ("data: &d\n  a: '1'\nmore:\n  <<: *d\n  z: 1\n  z: 2\n", 10),
+    ("data: {<<: {q: 1, q: 2}}\n", 5)])
+def test_a_repeated_key_is_refused_with_its_line(data, line):
+    with pytest.raises(ApplyProblem, match=rf"\(line {line}\): the key '\w' is repeated"):
+        parse_documents("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n" + data)
+
+
+def test_merge_keys_overridden_by_an_explicit_key_still_load():
+    text = ("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n"
+            "a: &a {x: 1, y: 1}\nb: &b {<<: *a, x: 2}\nc: {<<: *b, y: 3}\nd: *b\n")
+    doc = parse_documents(text)[0]
+    assert doc["b"] == doc["d"] == {"x": 2, "y": 1}
+    assert doc["c"]["y"] == 3  # not c's x: PyYAML 6.0.4 takes it from the deeper anchor, in safe_load too
+
+
 def test_too_much_text_or_too_many_documents_is_refused():
     with pytest.raises(ApplyProblem, match="too long"):
         parse_documents("a" * 2_000_001)

@@ -59,7 +59,8 @@ def classify(pod, ignore_daemonsets, delete_emptydir, force):
 
 def plan(pods, pdbs, ignore_daemonsets=True, delete_emptydir=False, force=False):
     """One entry per pod: {"namespace", "name", "action", "reason", "pdb"}. `pdb` is None, or a sentence naming a budget that
-    matches the pod and (allowed disruptions in total) is too small for the pods being evicted under it."""
+    matches the pod and (allowed disruptions in total) is too small for the pods being evicted under it. `pdbs` None means the
+    budgets could not be read: none is checked, and the caller has to say so."""
     entries, per_budget = [], {}
     for pod in pods:
         action, reason = classify(pod, ignore_daemonsets, delete_emptydir, force)
@@ -68,7 +69,7 @@ def plan(pods, pdbs, ignore_daemonsets=True, delete_emptydir=False, force=False)
         entries.append(entry)
         if action != EVICT:
             continue
-        for budget in pdbs:
+        for budget in pdbs or ():
             bmeta = _meta(budget)
             spec = budget.get("spec") or {}
             if bmeta.get("namespace") == entry["namespace"] and selector_matches(spec.get("selector"), meta.get("labels")):

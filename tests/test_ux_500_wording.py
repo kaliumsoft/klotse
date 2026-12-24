@@ -239,6 +239,18 @@ def test_a_yaml_error_names_the_line_and_moves_the_cursor(qtbot, monkeypatch):
     assert dialog.editor.textCursor().blockNumber() == 3
 
 
+def test_the_editor_refuses_a_repeated_key(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox, QPlainTextEdit
+    from klotse.ui import edit_dialog
+    dialog = edit_dialog.EditDialog.__new__(edit_dialog.EditDialog)
+    dialog.editor = QPlainTextEdit("metadata:\n  name: ok\ndata:\n  L: debug\n  L: error\n")
+    qtbot.addWidget(dialog.editor)
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: shown.append(a[2]))
+    assert dialog._parse() is None
+    assert shown == ["Line 5, column 3: the key 'L' is repeated"]
+
+
 def test_a_plugin_setting_error_shows_the_help_not_the_regular_expression(qtbot, monkeypatch):
     from types import SimpleNamespace as NS
     from PySide6.QtWidgets import QMessageBox

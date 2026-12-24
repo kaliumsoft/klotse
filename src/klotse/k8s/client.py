@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import datetime
 import functools
 import http.client
@@ -174,6 +175,9 @@ class ReadOnlyError(RuntimeError):
 READ_ONLY_MESSAGE = "This cluster is in read-only mode, so nothing was changed. View > Read-only mode turns it off."
 
 
+_GO_FAILURES = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError)  # the Go helper failed: ask the Python client
+
+
 _dry = threading.local()  # `on` is true on a worker thread while it makes a dry-run save
 _WRITES = ("POST", "PUT", "PATCH", "DELETE")
 
@@ -326,6 +330,33 @@ class KubeService:
         self._custom = None
         self._api_client = None
 
+    def _go_backend(self):
+        """The Go helper if this request may use it, else None. Never during a dry run (`_dry.on`): its requests carry no dryRun
+        parameter, so they would really write."""
+        backend = getattr(self, "overview_backend", None)
+        if backend is None or not backend.executable or getattr(self, "proxy", None) or getattr(_dry, "on", False):
+            return None
+        return backend
+
+    def _ask_go(self, call, kind=None, label=None, *, then=None, fallback=True, api_raises=True):
+        """(True, the answer of `call(helper)`, passed through `then`), asked in one of the cluster's request slots and timed as
+        `kind`/`label`; (False, None) when the Python client has to do it. `api_raises` says which ApiExceptions reach the caller
+        instead: True all, False none, or a tuple of statuses. With `fallback=False` every failure reaches the caller."""
+        backend = self._go_backend()
+        if backend is None:
+            return False, None
+        try:
+            with backend.slot(self._overview_context) as wait, (
+                    timings.timed(kind, label, cluster=self._overview_context, wait=wait) if kind else contextlib.nullcontext()):
+                answer = call(backend)
+            return True, then(answer) if then else answer
+        except (ApiException, *_GO_FAILURES) as error:
+            # `fallback=False` is for writes that must not be sent twice: a lost answer does not mean that nothing happened, so a
+            # second request through Python could create a second object or start a second rollout.
+            if not fallback or (isinstance(error, ApiException) and (api_raises is True or error.status in (api_raises or ()))):
+                raise
+        return False, None
+
     def _raw_items(self, fn, *args, **kwargs):
         """Items of a paged list as plain dicts, straight from the JSON: the Kubernetes client's model deserialization costs about
         3 ms per pod (14 s against 1.3 s for `json.loads` on 18,000 pods), and the analysis windows only read dicts anyway."""
@@ -385,15 +416,10 @@ class KubeService:
             reader, args = self._core.list_pod_for_all_namespaces, ()
 
         def page(**options):
-            backend = self.overview_backend
-            if backend is not None and backend.executable and not self.proxy:
-                try:
-                    with backend.slot(self._overview_context):
-                        return backend.pod_page(self.kubeconfig, self._overview_context, namespace, options["limit"],
-                                                self._overview_exec_env, options["_continue"], {})
-                except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                    pass
-            return reader(*args, **options)
+            answered, found = self._ask_go(lambda go: go.pod_page(
+                self.kubeconfig, self._overview_context, namespace, options["limit"], self._overview_exec_env, options["_continue"], {}),
+                api_raises=False)
+            return found if answered else reader(*args, **options)
 
         return self._raw_items(page, log=log)
 
@@ -515,13 +541,13 @@ class KubeService:
         api.set_default_header("Accept-Encoding", "gzip")
         core = client.CoreV1Api(api)
         go_discovered = False
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
+        backend = self._go_backend()
+        if backend is not None:
             try:
                 with backend.slot(context) as wait, timings.timed("connect", "go:api-discovery", cluster=context, wait=wait):
                     backend.discovery(self.kubeconfig, context, variables or {}, "", "v1")
                 go_discovered = True
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
+            except (ApiException, *_GO_FAILURES):
                 pass
         if not go_discovered:
             try:
@@ -539,7 +565,7 @@ class KubeService:
         # An access review needs a valid token and no extra rights (every signed-in user may create one), so a 401 here
         # fails the connection and the user sees the sign-in advice. Other answers are not treated as failures.
         checked_by_go = False
-        if backend is not None and backend.executable and not self.proxy:
+        if backend is not None:
             try:
                 with backend.slot(context) as wait, timings.timed("connect", "go:credentials-review", cluster=context, wait=wait):
                     backend.authorization_review(self.kubeconfig, context, "", variables or {}, "check",
@@ -550,7 +576,7 @@ class KubeService:
                 if e.status == 401:
                     unauthenticated(e)
                 checked_by_go = True
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
+            except _GO_FAILURES:
                 pass
         if not checked_by_go:
             try:
@@ -576,15 +602,12 @@ class KubeService:
 
     @mutating
     def create_namespace(self, body):
-        backend = getattr(self, "overview_backend", None)
-        metadata = body.get("metadata") or {}
-        if backend is not None and backend.executable and not self.proxy and metadata.get("name"):
-            # Do not retry a create after an ambiguous response.
-            with backend.slot(self._overview_context) as wait, timings.timed(
-                    "api-write", "go:namespace.create", cluster=self._overview_context, wait=wait):
-                result = backend.create_resource(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                                 "Namespace", None, body)
-            return map_namespace(client.V1Namespace.from_dict(result)) if result is not None else None
+        if (body.get("metadata") or {}).get("name"):
+            answered, result = self._ask_go(lambda go: go.create_resource(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, "Namespace", None, body),
+                "api-write", "go:namespace.create", fallback=False)
+            if answered:
+                return map_namespace(self._deserialize_go_object(result, "V1Namespace")) if result is not None else None
         return map_namespace(self._core.create_namespace(body))
 
     @mutating
@@ -593,17 +616,11 @@ class KubeService:
         returns the stored row."""
         ns = (body.get("metadata") or {}).get("namespace") or "default"
         metadata = body.get("metadata") or {}
-        backend = getattr(self, "overview_backend", None)
-        if (backend is not None and backend.executable and not self.proxy and not getattr(_dry, "on", False)
-                and metadata.get("name")
-                and not metadata.get("generateName")):
-            # Do not retry a create after an ambiguous response; a second POST could create another object.
-            with backend.slot(self._overview_context) as wait, timings.timed(
-                    "api-write", "go:resource.create", cluster=self._overview_context, wait=wait):
-                result = backend.create_resource(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                                 kind, ns, body)
+        if metadata.get("name") and not metadata.get("generateName"):
+            result = self._ask_go(lambda go: go.create_resource(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, kind, ns, body), "api-write", "go:resource.create", fallback=False)[1]
             if result is not None:
-                obj = getattr(client, f"V1{kind}").from_dict(result)
+                obj = self._deserialize_go_object(result, f"V1{kind}")
                 if kind == "Pod":
                     return map_pod(obj)
                 if kind == "Deployment":
@@ -639,19 +656,10 @@ class KubeService:
     def patch_secret(self, namespace, name, patch):
         """Change a Secret with a merge patch that holds only what changed (a key set to None is removed). The values that
         were not touched are never sent back."""
-        backend = getattr(self, "overview_backend", None)
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:secret.patch", cluster=self._overview_context, wait=wait):
-                    result = backend.patch_secret(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                                  namespace, name, patch)
-                if result is not None:
-                    return SPEC_BY_KIND["Secret"].mapper(client.V1Secret.from_dict(result))
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        result = self._ask_go(lambda go: go.patch_secret(
+            self.kubeconfig, self._overview_context, self._overview_exec_env, namespace, name, patch), "api-write", "go:secret.patch")[1]
+        if result is not None:
+            return SPEC_BY_KIND["Secret"].mapper(self._deserialize_go_object(result, "V1Secret"))
         return SPEC_BY_KIND["Secret"].mapper(self._core.patch_namespaced_secret(name, namespace, patch))
 
     @mutating
@@ -661,34 +669,25 @@ class KubeService:
         spec = SPEC_BY_KIND.get(kind)
         can_replace = kind in {"Namespace", "Pod", "Node", "ReplicaSet", "Deployment", "StatefulSet"} or (
             spec is not None and spec.editable)
-        backend = getattr(self, "overview_backend", None)
-        if (can_replace and backend is not None and backend.executable and not self.proxy
-                and not getattr(_dry, "on", False)):
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:resource.replace", cluster=self._overview_context, wait=wait):
-                    result = backend.replace_resource(self.kubeconfig, self._overview_context,
-                                                      self._overview_exec_env, kind, meta["name"],
-                                                      meta.get("namespace") or None, body)
-                if result is not None:
-                    obj = getattr(client, f"V1{kind}").from_dict(result)
-                    if kind == "Namespace":
-                        return map_namespace(obj)
-                    if kind == "Pod":
-                        return map_pod(obj)
-                    if kind == "Node":
-                        return map_node(obj)
-                    if kind == "Deployment":
-                        return map_deployment(obj)
-                    if kind == "StatefulSet":
-                        return map_statefulset(obj)
-                    if kind == "ReplicaSet":
-                        return map_replicaset(obj)
-                    return spec.mapper(obj)
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        if can_replace:
+            result = self._ask_go(lambda go: go.replace_resource(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, kind, meta["name"], meta.get("namespace") or None, body),
+                "api-write", "go:resource.replace")[1]
+            if result is not None:
+                obj = self._deserialize_go_object(result, f"V1{kind}")
+                if kind == "Namespace":
+                    return map_namespace(obj)
+                if kind == "Pod":
+                    return map_pod(obj)
+                if kind == "Node":
+                    return map_node(obj)
+                if kind == "Deployment":
+                    return map_deployment(obj)
+                if kind == "StatefulSet":
+                    return map_statefulset(obj)
+                if kind == "ReplicaSet":
+                    return map_replicaset(obj)
+                return spec.mapper(obj)
         if kind == "Namespace":
             return map_namespace(api.replace_namespace(meta["name"], body))
         if kind == "Pod":
@@ -753,18 +752,9 @@ class KubeService:
         if resource is None:
             raise ValueError(f"Scaling {kind} is not supported")
         plural, method = resource
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:scale", cluster=self._overview_context, wait=wait):
-                    backend.scale(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                  plural, name, namespace, replicas)
-                return
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        if self._ask_go(lambda go: go.scale(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, plural, name, namespace, replicas), "api-write", "go:scale")[0]:
+            return
         body = {"spec": {"replicas": replicas}}
         apps = self._apps
         getattr(apps, method)(name, namespace, body)
@@ -789,8 +779,6 @@ class KubeService:
         if not dry_run and getattr(self, "read_only", False):
             raise ReadOnlyError(READ_ONLY_MESSAGE)  # a dry run changes nothing, so a read-only cluster still allows it
         dyn = self._dynamic_client()
-        backend = getattr(self, "overview_backend", None)
-        use_go = backend is not None and backend.executable and not getattr(self, "proxy", None)
         results = []
         for doc in docs:
             meta = doc.get("metadata") or {}
@@ -798,15 +786,15 @@ class KubeService:
             try:
                 resource = dyn.resources.get(api_version=doc["apiVersion"], kind=doc["kind"])
                 ns = (ns or default_namespace) if resource.namespaced else ""
-                if use_go and (not resource.namespaced or ns):
+                answered = False
+                if not resource.namespaced or ns:
                     api_version = doc["apiVersion"]
                     group, version = api_version.split("/", 1) if "/" in api_version else ("", api_version)
-                    with backend.slot(self._overview_context) as wait, timings.timed(
-                            "api-write", "go:manifest.apply", cluster=self._overview_context, wait=wait):
-                        backend.apply_resource(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                               group, version, resource.name, resource.namespaced, ns, name,
-                                               self.FIELD_MANAGER, doc, dry_run)
-                else:
+                    answered = self._ask_go(lambda go: go.apply_resource(
+                        self.kubeconfig, self._overview_context, self._overview_exec_env, group, version, resource.name,
+                        resource.namespaced, ns, name, self.FIELD_MANAGER, doc, dry_run),
+                        "api-write", "go:manifest.apply", fallback=False)[0]
+                if not answered:
                     options = {"dry_run": "All"} if dry_run else {}
                     dyn.server_side_apply(resource, body=doc, name=name, namespace=ns or None, force_conflicts=False,
                                           field_manager=self.FIELD_MANAGER, **options)
@@ -822,18 +810,8 @@ class KubeService:
     def my_permissions(self, namespace):
         """What the signed-in user may do in `namespace` (SelfSubjectRulesReview). The answer can be incomplete: some
         authorizers cannot list their rules, so `incomplete` is passed on and the "Can I?" check is the definite one."""
-        backend = self.overview_backend
-        result = None
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-read", "go:permissions.rules", cluster=self._overview_context, wait=wait):
-                    result = backend.authorization_review(self.kubeconfig, self._overview_context, namespace,
-                                                          self._overview_exec_env, "rules")
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        result = self._ask_go(lambda go: go.authorization_review(
+            self.kubeconfig, self._overview_context, namespace, self._overview_exec_env, "rules"), "api-read", "go:permissions.rules")[1]
         if result is None:
             api = client.AuthorizationV1Api(self._api_client)
             review = client.V1SelfSubjectRulesReview(spec=client.V1SelfSubjectRulesReviewSpec(namespace=namespace))
@@ -859,20 +837,10 @@ class KubeService:
         """(allowed, reason) for one verb on one resource (`pods`, or `pods/log` for a subresource) in `namespace`
         (SelfSubjectAccessReview)."""
         resource, _, subresource = resource.partition("/")
-        backend = self.overview_backend
-        result = None
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-read", "go:permissions.check", cluster=self._overview_context, wait=wait):
-                    result = backend.authorization_review(self.kubeconfig, self._overview_context, namespace,
-                                                          self._overview_exec_env, "check", authorizationVerb=verb,
-                                                          authorizationGroup=group, authorizationResource=resource,
-                                                          authorizationSubresource=subresource, authorizationName=name)
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        result = self._ask_go(lambda go: go.authorization_review(
+            self.kubeconfig, self._overview_context, namespace, self._overview_exec_env, "check", authorizationVerb=verb,
+            authorizationGroup=group, authorizationResource=resource, authorizationSubresource=subresource, authorizationName=name),
+            "api-read", "go:permissions.check")[1]
         if result is None:
             attributes = client.V1ResourceAttributes(namespace=namespace or None, verb=verb, group=group, resource=resource,
                                                      subresource=subresource or None, name=name or None)
@@ -923,13 +891,9 @@ class KubeService:
                   "DaemonSet": "patch_namespaced_daemon_set"}.get(kind)
         if method is None:
             raise ValueError(f"Restarting {kind} is not supported")
-        backend = getattr(self, "overview_backend", None)
-        if backend is not None and backend.executable and not self.proxy:
-            # A second restart with a fresh timestamp would trigger another rollout after an ambiguous response.
-            with backend.slot(self._overview_context) as wait, timings.timed(
-                    "api-write", "go:resource.restart", cluster=self._overview_context, wait=wait):
-                backend.restart_resource(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                         kind, name, namespace, stamp)
+        # A second restart with a fresh timestamp would trigger another rollout after an ambiguous response.
+        if self._ask_go(lambda go: go.restart_resource(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, kind, name, namespace, stamp), "api-write", "go:resource.restart", fallback=False)[0]:
             return
         getattr(self._apps, method)(name, namespace, body)
 
@@ -958,32 +922,17 @@ class KubeService:
                                               batch.read_namespaced_cron_job, timeout=None))
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%y%m%d%H%M%S")
         body = self.manual_job_body(cronjob, stamp)
-        backend = getattr(self, "overview_backend", None)
-        if backend is not None and backend.executable and not self.proxy:
-            # The deterministic Job name prevents duplicate creation if the request outcome is ambiguous.
-            with backend.slot(self._overview_context) as wait, timings.timed(
-                    "api-write", "go:cronjob.run", cluster=self._overview_context, wait=wait):
-                backend.create_resource(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                        "Job", namespace, body)
-            return body["metadata"]["name"]
-        batch.create_namespaced_job(namespace, body)
+        # The deterministic Job name prevents duplicate creation if the request outcome is ambiguous.
+        if not self._ask_go(lambda go: go.create_resource(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, "Job", namespace, body), "api-write", "go:cronjob.run", fallback=False)[0]:
+            batch.create_namespaced_job(namespace, body)
         return body["metadata"]["name"]
 
     @mutating
     def set_cronjob_suspended(self, name, namespace, suspend):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:cronjob.suspend", cluster=self._overview_context, wait=wait):
-                    backend.set_cronjob_suspended(self.kubeconfig, self._overview_context,
-                                                  self._overview_exec_env, name, namespace, bool(suspend))
-                return
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
-        self._apis["batch"].patch_namespaced_cron_job(name, namespace, {"spec": {"suspend": bool(suspend)}})
+        if not self._ask_go(lambda go: go.set_cronjob_suspended(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, name, namespace, bool(suspend)), "api-write", "go:cronjob.suspend")[0]:
+            self._apis["batch"].patch_namespaced_cron_job(name, namespace, {"spec": {"suspend": bool(suspend)}})
 
     def deployment_history(self, namespace, name):
         """The revisions of a Deployment, newest first (see k8s.rollout.history): its ReplicaSets, found through the
@@ -1010,13 +959,8 @@ class KubeService:
             raise ValueError(f"ReplicaSet {replica_set_name} does not belong to Deployment {name}.")
         template = rollout.rollback_template(replica_set)
         patch = [{"op": "replace", "path": "/spec/template", "value": template}]
-        backend = getattr(self, "overview_backend", None)
-        if backend is not None and backend.executable and not getattr(self, "proxy", None):
-            with backend.slot(self._overview_context) as wait, timings.timed(
-                    "api-write", "go:deployment.rollback", cluster=self._overview_context, wait=wait):
-                backend.rollback_deployment(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                            namespace, name, patch)
-        else:
+        if not self._ask_go(lambda go: go.rollback_deployment(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, namespace, name, patch), "api-write", "go:deployment.rollback", fallback=False)[0]:
             self._apps.patch_namespaced_deployment(name, namespace, patch)
 
     def pods_by_selector(self, namespace, selector):
@@ -1051,14 +995,14 @@ class KubeService:
                                                       timestamps=timestamps, previous=previous,
                                                       _preload_content=False, **extra)
 
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
+        backend = self._go_backend()
+        if backend is not None:
             try:
                 return backend.pod_log_stream(self.kubeconfig, self._overview_context, self._overview_exec_env,
                                               namespace, pod, container, tail, timestamps, previous,
                                               int(since_seconds) if since_seconds else None, follow and not previous,
                                               fallback=python_stream)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
+            except (ApiException, *_GO_FAILURES):
                 pass
         return python_stream()
 
@@ -1066,19 +1010,10 @@ class KubeService:
     def delete_pod(self, name, namespace, force=False, uid=""):
         """Delete one pod. With the `uid` of the pod the user chose, the server refuses to delete a replacement that took
         its name since the list was read (#651)."""
-        backend = self.overview_backend
         # A retry without a UID could delete a replacement after a lost response.
-        if backend is not None and backend.executable and uid and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:pod.delete", cluster=self._overview_context, wait=wait):
-                    backend.delete_pod(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                       name, namespace, force, uid)
-                return
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        if uid and self._ask_go(lambda go: go.delete_pod(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, name, namespace, force, uid), "api-write", "go:pod.delete")[0]:
+            return
         body = {}
         if force:
             body = {"grace_period_seconds": 0, "propagation_policy": "Background"}
@@ -1089,16 +1024,9 @@ class KubeService:
 
     # ---- API discovery (for the role editor's pickers) --------------------
     def _go_discovery(self, group="", version=None):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-read", "go:api-discovery", cluster=self._overview_context, wait=wait):
-                    payload = backend.discovery(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                                group, version)
-                return self._deserialize_go_object(payload, "V1APIGroupList" if version is None else "V1APIResourceList")
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
-        return None
+        model = "V1APIGroupList" if version is None else "V1APIResourceList"
+        return self._ask_go(lambda go: go.discovery(self.kubeconfig, self._overview_context, self._overview_exec_env, group, version), "api-read", "go:api-discovery",
+                            then=lambda payload: self._deserialize_go_object(payload, model), api_raises=False)[1]
 
     def discovery_groups(self):
         """[(group, preferred version)] for the core group and every API group the cluster serves (one call)."""
@@ -1203,18 +1131,13 @@ class KubeService:
         return [map_helm_release(row) for row in helm.release_rows(items)]
 
     def _search_metadata_page(self, api, infix, namespace, token, options):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
+        def ask(go):
             group = {"core": "", "apps": "apps", "batch": "batch", "net": "networking.k8s.io"}[api]
             plural = infix.replace("_", "") + ("es" if infix == "ingress" else "s")
-            try:
-                with backend.slot(self._overview_context):
-                    return backend.metadata_page(self.kubeconfig, self._overview_context, namespace, search.PAGE_LIMIT,
-                                                 self._overview_exec_env, group, plural, token,
-                                                 options.get("label_selector", ""))
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                pass
-        return None
+            return go.metadata_page(self.kubeconfig, self._overview_context, namespace, search.PAGE_LIMIT, self._overview_exec_env,
+                                    group, plural, token, options.get("label_selector", ""))
+
+        return self._ask_go(ask, api_raises=False)[1]
 
     def search_objects(self, text, namespace=None, cancel=None, limit=search.HIT_LIMIT):
         """Find objects by name, label, kind or namespace across the common kinds (see `k8s/search.py` for the query words).
@@ -1280,8 +1203,7 @@ class KubeService:
             raise helm.HelmError(f"'{name}' is not a release name.")
         found, skipped = [], 0
         selector = f"{helm.LABEL_SELECTOR},name={name}"
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
+        if self._go_backend() is not None:
             revisions = self._secret_metadata(namespace, selector)
             secrets = []
             prefix = f"sh.helm.release.v1.{name}.v"
@@ -1453,18 +1375,10 @@ class KubeService:
             raise ValueError(f"Deleting {kind} is not supported")
         if not uid:
             raise ValueError(f"{kind} UID is missing; refresh the list first")
-        backend = getattr(self, "overview_backend", None)
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:resource.delete", cluster=self._overview_context, wait=wait):
-                    backend.delete_resource(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                            kind, namespace if namespaced else None, uid, propagation)
-                return
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        if self._ask_go(lambda go: go.delete_resource(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, kind, namespace if namespaced else None, uid, propagation),
+                "api-write", "go:resource.delete")[0]:
+            return
         api = self._apis[api_key]
         body = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid), propagation_policy=propagation)
         if namespaced:
@@ -1476,17 +1390,13 @@ class KubeService:
     def create_custom(self, group, version, plural, namespaced, body):
         """Create an instance of a custom resource from a manifest (the Gateway API kinds are edited this way)."""
         namespace = (body.get("metadata") or {}).get("namespace") or "default"
-        backend = getattr(self, "overview_backend", None)
         metadata = body.get("metadata") or {}
-        if (backend is not None and backend.executable and not self.proxy and not getattr(_dry, "on", False)
-                and metadata.get("name")
-                and not metadata.get("generateName")):
-            # Do not retry a create after an ambiguous response; a generated name could create a second object.
-            with backend.slot(self._overview_context) as wait, timings.timed(
-                    "api-write", "go:custom.create", cluster=self._overview_context, wait=wait):
-                return backend.create_custom(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                             group, version, plural, namespaced,
-                                             namespace if namespaced else None, body)
+        if metadata.get("name") and not metadata.get("generateName"):
+            answered, result = self._ask_go(lambda go: go.create_custom(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, group, version, plural, namespaced, namespace if namespaced else None, body),
+                "api-write", "go:custom.create", fallback=False)
+            if answered:
+                return result
         if namespaced:
             return self._custom.create_namespaced_custom_object(group, version, namespace, plural, body)
         return self._custom.create_cluster_custom_object(group, version, plural, body)
@@ -1495,20 +1405,11 @@ class KubeService:
     def replace_custom(self, group, version, plural, namespaced, namespace, name, body):
         """Replace an instance with the edited manifest. The manifest carries the resourceVersion it was read with, so an
         object changed by someone else meanwhile is refused (409) instead of overwritten."""
-        backend = getattr(self, "overview_backend", None)
-        if backend is not None and backend.executable and not self.proxy and not getattr(_dry, "on", False):
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:custom.replace", cluster=self._overview_context, wait=wait):
-                    result = backend.replace_custom(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                                    group, version, plural, namespaced,
-                                                    namespace if namespaced else None, name, body)
-                if result is not None:
-                    return result
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        result = self._ask_go(lambda go: go.replace_custom(
+            self.kubeconfig, self._overview_context, self._overview_exec_env, group, version, plural, namespaced, namespace if namespaced else None, name, body),
+            "api-write", "go:custom.replace")[1]
+        if result is not None:
+            return result
         if namespaced:
             return self._custom.replace_namespaced_custom_object(group, version, namespace, plural, name, body)
         return self._custom.replace_cluster_custom_object(group, version, plural, name, body)
@@ -1518,19 +1419,14 @@ class KubeService:
         """Delete an instance of a custom resource; the UID precondition keeps a replacement with the same name from being deleted."""
         if not uid:
             raise ValueError("The UID is missing; refresh the list first")
-        backend = getattr(self, "overview_backend", None)
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:custom.delete", cluster=self._overview_context, wait=wait):
-                    result = backend.delete_custom(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                                   group, version, plural, namespaced,
-                                                   namespace if namespaced else None, name, uid)
-                return client.V1Status.from_dict(result) if result else None
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        answered, result = self._ask_go(lambda go: go.delete_custom(
+            self.kubeconfig, self._overview_context, self._overview_exec_env, group, version, plural, namespaced, namespace if namespaced else None, name, uid),
+            "api-write", "go:custom.delete")
+        if answered:
+            # The server answers a Status, or the object itself while finalizers hold it: that one is no V1Status.
+            if result and result.get("kind") == "Status":
+                return self._deserialize_go_object(result, "V1Status")
+            return result or None
         body = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid))
         if namespaced:
             return self._custom.delete_namespaced_custom_object(group, version, namespace, plural, name, body=body, _request_timeout=15)
@@ -1538,34 +1434,15 @@ class KubeService:
 
     @mutating
     def cordon_node(self, name, unschedulable):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:node.cordon", cluster=self._overview_context, wait=wait):
-                    backend.cordon_node(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                        name, unschedulable)
-                return
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
-        self._core.patch_node(name, {"spec": {"unschedulable": unschedulable}}, _request_timeout=15)
+        if not self._ask_go(lambda go: go.cordon_node(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, name, unschedulable), "api-write", "go:node.cordon")[0]:
+            self._core.patch_node(name, {"spec": {"unschedulable": unschedulable}}, _request_timeout=15)
 
     @mutating
     def delete_node(self, name, uid, force=False):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-write", "go:node.delete", cluster=self._overview_context, wait=wait):
-                    backend.delete_node(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                        name, uid, force)
-                return
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        if self._ask_go(lambda go: go.delete_node(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, name, uid, force), "api-write", "go:node.delete")[0]:
+            return
         # Do not delete a replacement node that reused the selected node's name.
         self._core.delete_node(name, body=client.V1DeleteOptions(
             preconditions=client.V1Preconditions(uid=uid),
@@ -1621,10 +1498,8 @@ class KubeService:
         return [scoped(api, spec.snake)]
 
     def watch_changes_for_view(self, fn, args, stop, timeout=20):
-        backend = self.overview_backend
-        if backend is None or not backend.executable or self.proxy:
-            return self.watch_changes(fn, args, stop, timeout)
-        target = self._go_watch_target(fn, args)
+        backend = self._go_backend()
+        target = self._go_watch_target(fn, args) if backend is not None else None
         if target is None:
             return self.watch_changes(fn, args, stop, timeout)
         group, version, plural, namespace = target
@@ -1726,18 +1601,15 @@ class KubeService:
     # ---- metrics-server (optional): every call degrades to "no data" ------
     def _metrics(self, plural, namespace=None, label_selector=None):
         """Items of metrics.k8s.io/v1beta1 <plural>, optionally narrowed by labels, or [] when unavailable."""
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:metrics." + plural, cluster=self._overview_context, wait=wait):
-                    return backend.resources(self.kubeconfig, self._overview_context, namespace, self.page_size,
-                                             self._overview_exec_env, "metrics.k8s.io", "v1beta1", plural,
-                                             label_selector, None)
-            except ApiException as error:
-                if error.status in (403, 404):
-                    return []
-            except (OSError, RuntimeError, ValueError, KeyError):
-                pass
+        try:
+            answered, items = self._ask_go(lambda go: go.resources(
+                self.kubeconfig, self._overview_context, namespace, self.page_size, self._overview_exec_env,
+                "metrics.k8s.io", "v1beta1", plural, label_selector, None),
+                "api-list", "go:metrics." + plural, api_raises=(403, 404))
+            if answered:
+                return items
+        except ApiException:  # no metrics API, or no right to read it
+            return []
         try:
             options = {"label_selector": label_selector} if label_selector else {}
             if namespace:
@@ -1760,14 +1632,9 @@ class KubeService:
             group, version = parts[4:]
         else:
             return json.loads(self._get_text(path, "application/json", 60))
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-read", "go:openapi", cluster=self._overview_context, wait=wait):
-                    return backend.openapi(self.kubeconfig, self._overview_context, self._overview_exec_env, group, version)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                pass
-        return json.loads(self._get_text(path, "application/json", 60))
+        answered, document = self._ask_go(lambda go: go.openapi(
+            self.kubeconfig, self._overview_context, self._overview_exec_env, group, version), "api-read", "go:openapi", api_raises=False)
+        return document if answered else json.loads(self._get_text(path, "application/json", 60))
 
     def find_prometheus(self):
         """Services that look like a Prometheus or VictoriaMetrics query endpoint, best first (`k8s.prometheus.candidates`), from the Services
@@ -1852,8 +1719,8 @@ class KubeService:
         """The answer text for `path`: through the API server proxy, or, for a ref with `local_port` (a port-forward Klotse started), a GET to
         127.0.0.1 on that port: plain HTTP, or https when `scheme` is "https" (certificate errors are ignored only when `insecure` is set).
         Raises PrometheusError saying which step failed."""
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
+        backend = self._go_backend()
+        if backend is not None:
             try:
                 if ref.get("url"):
                     mode, origin = "url", ref["origin"]
@@ -1877,7 +1744,7 @@ class KubeService:
                 return backend.prometheus_get(
                     self.kubeconfig, self._overview_context, self._overview_exec_env, "api", path, timeout,
                 )
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
+            except (ApiException, *_GO_FAILURES):
                 pass
         if ref.get("url"):
             return self._direct_get(ref, path, timeout)
@@ -1971,30 +1838,22 @@ class KubeService:
         """One metrics-server reading for the usage chart: {line: (timestamp, cores, MiB)} for a Pod (a line per container, and a total),
         a Node (one line) or a set of pods picked by a label `selector` (a workload: a total and a line per pod). One small request, not
         a list of all pods. An object metrics-server has no reading for yet gives {}. Looking only."""
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-list", "go:metrics.sample", cluster=self._overview_context, wait=wait):
-                    if kind == "Node":
-                        item = backend.resource(self.kubeconfig, self._overview_context, None, self._overview_exec_env,
-                                                "metrics.k8s.io", "v1beta1", "nodes", name)
-                        return metrics_history.node_sample(item)
-                    if kind == "Pod":
-                        item = backend.resource(self.kubeconfig, self._overview_context, namespace, self._overview_exec_env,
-                                                "metrics.k8s.io", "v1beta1", "pods", name)
-                        return metrics_history.pod_sample(item)
-                    items = backend.resources(self.kubeconfig, self._overview_context, namespace, self.page_size,
-                                              self._overview_exec_env, "metrics.k8s.io", "v1beta1", "pods", selector, None)
-                    return metrics_history.workload_sample(items)
-            except ApiException as error:
-                if error.status == 404:
-                    return {}
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
-        api = self._custom
+        def ask(go):
+            if kind == "Node":
+                return metrics_history.node_sample(go.resource(
+                    self.kubeconfig, self._overview_context, None, self._overview_exec_env, "metrics.k8s.io", "v1beta1", "nodes", name))
+            if kind == "Pod":
+                return metrics_history.pod_sample(go.resource(
+                    self.kubeconfig, self._overview_context, namespace, self._overview_exec_env, "metrics.k8s.io", "v1beta1", "pods", name))
+            return metrics_history.workload_sample(go.resources(
+                self.kubeconfig, self._overview_context, namespace, self.page_size, self._overview_exec_env,
+                "metrics.k8s.io", "v1beta1", "pods", selector, None))
+
         try:
+            answered, sample = self._ask_go(ask, "api-list", "go:metrics.sample")
+            if answered:
+                return sample
+            api = self._custom
             if kind == "Node":
                 return metrics_history.node_sample(api.get_cluster_custom_object("metrics.k8s.io", "v1beta1", "nodes", name, _request_timeout=15))
             if kind == "Pod":
@@ -2043,22 +1902,17 @@ class KubeService:
         return [map_namespace(n) for n in items]
 
     def _pod_page(self, namespace, limit, token, options):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:pods.page", cluster=self._overview_context, wait=wait):
-                    page = backend.pod_page(self.kubeconfig, self._overview_context, namespace, limit,
-                                            self._overview_exec_env, token, options)
-                return self._deserialize_go_object(page, "V1PodList")
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        answered, page = self._ask_go(lambda go: go.pod_page(
+            self.kubeconfig, self._overview_context, namespace, limit, self._overview_exec_env, token, options),
+            "api-list", "go:pods.page", then=lambda found: self._deserialize_go_object(found, "V1PodList"), api_raises=False)
+        if answered:
+            return page
         if namespace:
             return self._core.list_namespaced_pod(namespace, limit=limit, _continue=token, _request_timeout=30, **options)
         return self._core.list_pod_for_all_namespaces(limit=limit, _continue=token, _request_timeout=30, **options)
 
     def _pod_items(self, namespace=None, **options):
-        backend = self.overview_backend
-        if backend is None or not backend.executable or self.proxy:
+        if self._go_backend() is None:
             if namespace:
                 return self._iter_list(self._core.list_namespaced_pod, namespace, **options)
             return self._iter_list(self._core.list_pod_for_all_namespaces, **options)
@@ -2116,24 +1970,14 @@ class KubeService:
         return data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
 
     def _server_metrics(self):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-read", "go:server-metrics", cluster=self._overview_context, wait=wait):
-                    return backend.server_metrics(self.kubeconfig, self._overview_context, self._overview_exec_env)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                pass
-        return self._get_text("/metrics", timeout=60)
+        answered, text = self._ask_go(lambda go: go.server_metrics(
+            self.kubeconfig, self._overview_context, self._overview_exec_env), "api-read", "go:server-metrics", api_raises=False)
+        return text if answered else self._get_text("/metrics", timeout=60)
 
     def _server_version(self):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-read", "go:server-version", cluster=self._overview_context, wait=wait):
-                    return backend.server_version(self.kubeconfig, self._overview_context, self._overview_exec_env)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, TypeError):
-                pass
-        return client.VersionApi(self._api_client).get_code(_request_timeout=15).git_version
+        answered, version = self._ask_go(lambda go: go.server_version(
+            self.kubeconfig, self._overview_context, self._overview_exec_env), "api-read", "go:server-version", api_raises=False)
+        return version if answered else client.VersionApi(self._api_client).get_code(_request_timeout=15).git_version
 
     def served_api_versions(self):
         """Every (group, version) the cluster serves, not only the preferred versions (the core group is ("", "v1"))."""
@@ -2162,17 +2006,11 @@ class KubeService:
 
     def trivy_report(self, key, namespace, name):
         """One report in full (its vulnerabilities, checks or secrets), as the dict the operator wrote."""
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed(
-                        "api-read", "go:trivy.report", cluster=self._overview_context, wait=wait):
-                    return backend.resource(self.kubeconfig, self._overview_context, namespace, self._overview_exec_env,
-                                            trivy.GROUP, trivy.VERSION, trivy.KINDS[key][0], name)
-            except ApiException:
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        answered, report = self._ask_go(lambda go: go.resource(
+            self.kubeconfig, self._overview_context, namespace, self._overview_exec_env,
+            trivy.GROUP, trivy.VERSION, trivy.KINDS[key][0], name), "api-read", "go:trivy.report")
+        if answered:
+            return report
         return self._custom.get_namespaced_custom_object(trivy.GROUP, trivy.VERSION, namespace, trivy.KINDS[key][0], name, _request_timeout=60)
 
     def preflight_data(self):
@@ -2231,23 +2069,17 @@ class KubeService:
             group, version, namespace = parts[2], parts[3], parts[5]
         else:
             group, version = None, None
-        backend = self.overview_backend
-        use_go = (backend is not None and backend.executable and not self.proxy
-                  and group is not None and version is not None and not params.keys() - {"labelSelector", "fieldSelector"})
+        use_go = group is not None and version is not None and not params.keys() - {"labelSelector", "fieldSelector"}
         while True:
             query = {**params, "limit": limit}
             if token:
                 query["continue"] = token
             began = time.perf_counter()
             table = None
-            if use_go:
-                try:
-                    with backend.slot(self._overview_context):
-                        table = backend.table_page(self.kubeconfig, self._overview_context, namespace, limit,
-                                                   self._overview_exec_env, parts[-1],
-                                                   {k: v for k, v in query.items() if k != "limit"}, group, version)
-                except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                    use_go = False
+            if use_go:  # once the helper failed or is not in use, the remaining pages are read by Python
+                use_go, table = self._ask_go(lambda go: go.table_page(
+                    self.kubeconfig, self._overview_context, namespace, limit, self._overview_exec_env, parts[-1],
+                    {k: v for k, v in query.items() if k != "limit"}, group, version), api_raises=False)
             if table is None:
                 response = api.rest_client.request("GET", f"{cfg.host}{path}?{urlencode(query)}", headers=headers, _request_timeout=60)
                 data = response.data if getattr(response, "data", None) is not None else response.read()
@@ -2331,17 +2163,11 @@ class KubeService:
         return self._api_client.sanitize_for_serialization(volume)
 
     def _pod_metrics(self, name, namespace):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-read", "go:metrics.pod", cluster=self._overview_context, wait=wait):
-                    return backend.resource(self.kubeconfig, self._overview_context, namespace, self._overview_exec_env,
-                                            "metrics.k8s.io", "v1beta1", "pods", name)
-            except ApiException as error:
-                if error.status in (403, 404):
-                    raise
-            except (OSError, RuntimeError, ValueError, KeyError):
-                pass
+        answered, item = self._ask_go(lambda go: go.resource(
+            self.kubeconfig, self._overview_context, namespace, self._overview_exec_env, "metrics.k8s.io", "v1beta1", "pods", name),
+            "api-read", "go:metrics.pod", api_raises=(403, 404))
+        if answered:
+            return item
         return self._custom.get_namespaced_custom_object(
             "metrics.k8s.io", "v1beta1", namespace, "pods", name, _request_timeout=10)
 
@@ -2357,15 +2183,12 @@ class KubeService:
         """The last `tail` lines of one container's log as text (not streamed), or of its previous run. Looking only."""
         if limit_bytes is not None and (not isinstance(limit_bytes, int) or limit_bytes <= 0):
             raise ValueError("limit_bytes must be a positive integer")
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy and type(tail) is int:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-read", "go:pod-log", cluster=self._overview_context, wait=wait):
-                    data = backend.pod_log(self.kubeconfig, self._overview_context, self._overview_exec_env,
-                                           namespace, pod, container, tail, previous, limit_bytes)
-                return self._pod_log_text(data, limit_bytes)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                pass
+        if type(tail) is int:
+            answered, text = self._ask_go(lambda go: go.pod_log(
+                self.kubeconfig, self._overview_context, self._overview_exec_env, namespace, pod, container, tail, previous, limit_bytes),
+                "api-read", "go:pod-log", then=lambda data: self._pod_log_text(data, limit_bytes), api_raises=False)
+            if answered:
+                return text
         options = dict(container=container, tail_lines=tail, previous=previous, _request_timeout=60)
         if limit_bytes is None:
             return self._core.read_namespaced_pod_log(pod, namespace, **options) or ""
@@ -2512,12 +2335,13 @@ class KubeService:
             return nodes_f.result(), pods_f.result()
 
     def drain_preview_data(self, node):
-        """(pod manifests on the node, PodDisruptionBudget manifests of the cluster) for `k8s.drain_plan.plan`. Looking only."""
+        """(pod manifests on the node, PodDisruptionBudget manifests of the cluster) for `k8s.drain_plan.plan`. Looking only.
+        The budgets are None when they cannot be read, which is not the same as a cluster without budgets."""
         pods = [r.raw for r in self.list_node_pods(node)]
         try:
             budgets = [r.raw for r in self.list_resource("poddisruptionbudgets")]
-        except Exception:  # noqa: BLE001 - no permission to read budgets: the preview then just cannot name them
-            budgets = []
+        except Exception:  # noqa: BLE001 - no permission to read budgets: the preview says that it does not know them
+            budgets = None
         return pods, budgets
 
     def _list_apps(self, all_fn, ns_fn, mapper, namespace, label_selector, field_selector, plural, model):
@@ -2545,16 +2369,9 @@ class KubeService:
     SECRET_METADATA_ACCEPT = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json"
 
     def _go_metadata_list(self, plural, namespace, label_selector, field_selector, *, group=""):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:metadata." + plural, cluster=self._overview_context, wait=wait):
-                    return backend.resources(self.kubeconfig, self._overview_context, namespace, 500,
-                                             self._overview_exec_env, group, "v1", plural, label_selector, field_selector,
-                                             metadata_only=True)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                pass
-        return None
+        return self._ask_go(lambda go: go.resources(
+            self.kubeconfig, self._overview_context, namespace, 500, self._overview_exec_env, group, "v1", plural,
+            label_selector, field_selector, metadata_only=True), "api-list", "go:metadata." + plural, api_raises=False)[1]
 
     def _secret_metadata(self, namespace, label_selector=None, field_selector=None):
         """The Secrets' metadata (names, labels, annotations, owners, creation time) as plain dicts: requested as
@@ -2642,18 +2459,10 @@ class KubeService:
         return rows[:self.EVENTS_SHOWN]
 
     def _go_typed_list(self, group, version, plural, model, namespace, options, *, max_items=0):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:list." + plural, cluster=self._overview_context, wait=wait):
-                    items = backend.resources(self.kubeconfig, self._overview_context, namespace, self.page_size,
-                                              self._overview_exec_env, group, version, plural,
-                                              options.get("label_selector"), options.get("field_selector"),
-                                              max_items=max_items)
-                return self._deserialize_overview(items, model)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
-        return None
+        return self._ask_go(lambda go: go.resources(
+            self.kubeconfig, self._overview_context, namespace, self.page_size, self._overview_exec_env, group, version, plural,
+            options.get("label_selector"), options.get("field_selector"), max_items=max_items),
+            "api-list", "go:list." + plural, then=lambda items: self._deserialize_overview(items, model), api_raises=False)[1]
 
     @staticmethod
     def _resource_address(spec):
@@ -2671,8 +2480,7 @@ class KubeService:
 
     def _resource_items(self, key, namespace=None, *, max_items=0, **options):
         spec = SPEC_BY_KEY[key]
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy and key != "secrets":
+        if key != "secrets":
             group, version, plural = self._resource_address(spec)
             if group is not None:
                 list_type = version.upper() + spec.kind + "List"
@@ -2698,19 +2506,11 @@ class KubeService:
         return [map_custom_object(i, group=group, kind=kind) for i in items]
 
     def _custom_items(self, group, version, plural, namespace, label_selector=None, field_selector=None):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:custom-resources", cluster=self._overview_context, wait=wait):
-                    return backend.resources(
-                        self.kubeconfig, self._overview_context, namespace, 500,
-                        self._overview_exec_env, group, version, plural, label_selector, field_selector,
-                    )
-            except ApiException as error:
-                if error.status in (403, 404):
-                    raise
-            except (OSError, RuntimeError, ValueError, KeyError):
-                pass
+        answered, found = self._ask_go(lambda go: go.resources(
+            self.kubeconfig, self._overview_context, namespace, 500, self._overview_exec_env, group, version, plural,
+            label_selector, field_selector), "api-list", "go:custom-resources", api_raises=(403, 404))
+        if answered:
+            return found
         api = self._custom
         if namespace:
             fn, args = api.list_namespaced_custom_object, (group, version, namespace, plural)
@@ -2826,15 +2626,13 @@ class KubeService:
             return result["counts"], lists, {"namespaces": result["namespaces"], "nodes": result["nodes"]}
 
     def _read_typed_object(self, group, plural, kind, name, namespace, reader, *, timeout=15, version="v1"):
-        backend = self.overview_backend
-        if group is not None and backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-read", "go:get." + plural, cluster=self._overview_context, wait=wait):
-                    item = backend.resource(self.kubeconfig, self._overview_context, namespace,
-                                            self._overview_exec_env, group, version, plural, name)
-                return self._deserialize_go_object(item, version.upper() + kind)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
-                pass
+        if group is not None:
+            answered, found = self._ask_go(lambda go: go.resource(
+                self.kubeconfig, self._overview_context, namespace, self._overview_exec_env, group, version, plural, name),
+                "api-read", "go:get." + plural, then=lambda item: self._deserialize_go_object(item, version.upper() + kind),
+                api_raises=False)
+            if answered:
+                return found
         args = (name,) if namespace is None else (name, namespace)
         if timeout is None:
             return reader(*args)
@@ -2851,58 +2649,47 @@ class KubeService:
         return deserialize(SimpleNamespace(data=data), model)
 
     def _cluster_overview_nodes(self):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:overview.nodes", cluster=self._overview_context, wait=wait):
-                    nodes = backend.nodes(self.kubeconfig, self._overview_context, self.page_size, self._overview_exec_env)
-                return [map_node(node, include_raw=False) for node in self._deserialize_overview(nodes, "V1NodeList")]
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                # The Python list is also compatible with older Go helper binaries.
-                pass
+        def rows(nodes):
+            return [map_node(node, include_raw=False) for node in self._deserialize_overview(nodes, "V1NodeList")]
+
+        answered, nodes = self._ask_go(lambda go: go.nodes(self.kubeconfig, self._overview_context, self.page_size, self._overview_exec_env),
+                                       "api-list", "go:overview.nodes", then=rows, api_raises=False)
+        if answered:
+            return nodes
+        # The Python list is also compatible with older Go helper binaries.
         return [map_node(node, include_raw=False) for node in self._iter_list(self._core.list_node)]
 
     def _cluster_overview_namespaces(self):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:overview.namespaces", cluster=self._overview_context, wait=wait):
-                    return backend.namespaces(self.kubeconfig, self._overview_context, self.page_size, self._overview_exec_env)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                # The Python list is also compatible with older Go helper binaries.
-                pass
+        answered, names = self._ask_go(lambda go: go.namespaces(
+            self.kubeconfig, self._overview_context, self.page_size, self._overview_exec_env),
+            "api-list", "go:overview.namespaces", api_raises=False)
+        if answered:
+            return names
+        # The Python list is also compatible with older Go helper binaries.
         return [ns.metadata.name for ns in self._iter_list(self._core.list_namespace)]
 
     def _cluster_overview_events(self, namespace=None):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:overview.events", cluster=self._overview_context, wait=wait):
-                    result = backend.events(self.kubeconfig, self._overview_context, self.page_size,
-                                            self._overview_exec_env, self.big, namespace=namespace)
-                mapper = SPEC_BY_KEY["events"].mapper
-                list_type = "CoreV1EventList" if hasattr(client, "CoreV1EventList") else "V1EventList"
-                recent = [mapper(event) for event in self._deserialize_overview(result["recent"], list_type)]
-                warnings = [mapper(event, lazy=True) for event in self._deserialize_overview(result["warnings"], list_type)]
-                return recent, result["count"], warnings
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                pass
-        return self._overview_events(namespace)
+        def rows(result):
+            mapper = SPEC_BY_KEY["events"].mapper
+            list_type = "CoreV1EventList" if hasattr(client, "CoreV1EventList") else "V1EventList"
+            recent = [mapper(event) for event in self._deserialize_overview(result["recent"], list_type)]
+            warnings = [mapper(event, lazy=True) for event in self._deserialize_overview(result["warnings"], list_type)]
+            return recent, result["count"], warnings
+
+        answered, events = self._ask_go(lambda go: go.events(
+            self.kubeconfig, self._overview_context, self.page_size, self._overview_exec_env, self.big, namespace=namespace),
+            "api-list", "go:overview.events", then=rows, api_raises=False)
+        return events if answered else self._overview_events(namespace)
 
     def _cluster_overview_node_usage(self):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:overview.metrics", cluster=self._overview_context, wait=wait):
-                    page = backend.node_metrics(self.kubeconfig, self._overview_context, self.page_size,
-                                                self._overview_exec_env)
-                return self._node_usage_from_metrics(page.get("items") or [])
-            except ApiException as error:
-                if error.status in (403, 404):
-                    return {}
-            except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
-                pass
-        return self.node_usage()
+        try:
+            answered, usage = self._ask_go(lambda go: go.node_metrics(
+                self.kubeconfig, self._overview_context, self.page_size, self._overview_exec_env),
+                "api-list", "go:overview.metrics", then=lambda page: self._node_usage_from_metrics(page.get("items") or []),
+                api_raises=(403, 404))
+        except ApiException:  # no metrics API, or no right to read it
+            return {}
+        return usage if answered else self.node_usage()
 
     def overview_cluster(self):
         # The five reads are independent and each is mostly waiting for the API server, so they run side by side: on a large
@@ -2954,10 +2741,10 @@ class KubeService:
                 "namespace_distribution": namespace_distribution}
 
     def overview_workloads(self, namespace=None):
-        if self.overview_backend is not None and self.overview_backend.executable and not self.proxy:
+        if self._go_backend() is not None:
             try:
                 counts, lists, _ = self._cluster_overview_pods(namespace)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
+            except (ApiException, *_GO_FAILURES):
                 counts, lists = self._overview_pods(namespace)
         else:
             counts, lists = self._overview_pods(namespace)
@@ -2968,14 +2755,11 @@ class KubeService:
         return {"counts": counts, "events": events, "lists": lists}
 
     def _overview_workload_counts(self, namespace):
-        backend = self.overview_backend
-        if backend is not None and backend.executable and not self.proxy:
-            try:
-                with backend.slot(self._overview_context) as wait, timings.timed("api-list", "go:overview.workloads", cluster=self._overview_context, wait=wait):
-                    return backend.workloads(self.kubeconfig, self._overview_context, namespace, self.page_size,
-                                             self._overview_exec_env)
-            except (ApiException, OSError, RuntimeError, ValueError, KeyError):
-                pass
+        answered, found = self._ask_go(lambda go: go.workloads(
+            self.kubeconfig, self._overview_context, namespace, self.page_size, self._overview_exec_env),
+            "api-list", "go:overview.workloads", api_raises=False)
+        if answered:
+            return found
         counts = {}
         apps = self._apps
         for key, all_fn, ns_fn in (

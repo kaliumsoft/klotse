@@ -3,9 +3,9 @@ name: CodeQL
 
 on:
   push:
-    branches: [master]
+    branches: [master, go-port]
   pull_request:
-    branches: [master]
+    branches: [master, go-port]
   schedule:
     - cron: "41 5 * * 3"
   workflow_dispatch:

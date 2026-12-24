@@ -54,6 +54,11 @@ def references(data):
         for kind, names in pod_references(spec).items():
             if kind in refs:
                 refs[kind] |= {(namespace, name) for name in names}
+    for pod in data.get("pods") or []:  # a generic ephemeral volume's claim is named after its pod
+        for volume in (pod.get("spec") or {}).get("volumes") or []:
+            if volume.get("ephemeral") is not None:
+                claim = f"{_meta(pod).get('name', '')}-{volume.get('name', '')}"
+                refs["PersistentVolumeClaim"].add((_namespace(pod), claim))
     for ingress in data.get("ingresses") or []:
         namespace = _namespace(ingress)
         for tls in (ingress.get("spec") or {}).get("tls") or []:

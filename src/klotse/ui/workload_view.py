@@ -68,10 +68,6 @@ def _facts(rows):
     return f"<table cellspacing='0'>{body}</table>"
 
 
-def _count(spec_value, status_value):
-    return f"{status_value or 0} of {spec_value or 0}"
-
-
 def _ready_tone(ready, wanted):
     if not wanted:
         return None

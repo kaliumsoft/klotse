@@ -72,41 +72,71 @@ def _load(path):
     return data or {}
 
 
+def _dicts(data, section):
+    return [item for item in (data.get(section) or []) if isinstance(item, dict)]
+
+
+def _names_used(context, key):
+    body = context.get("context")
+    return body.get(key) if isinstance(body, dict) else None
+
+
 def merge_into(target, source, backup=True):
     """Copy the clusters, contexts and users of the kubeconfig `source` into `target` (created when missing).
 
-    An entry whose name the target already has is not copied (reported in `skipped`). When the target exists it is first copied
-    to `<target>.bak`. The file is written through a temporary file and replaced in one step. Returns (added contexts, skipped)."""
+    A context whose name the target already has is not copied (reported in `skipped`). A cluster or user that an added context
+    names must end up as the source has it: a different one of the same name in the target is replaced when no context of the
+    target uses it (a leftover), else CloudError is raised and nothing is written. Other entries are only added when missing.
+    Everything else in the target is kept. When the target exists it is first copied to `<target>.bak`. The file (behind a
+    symlink: the file it points to) is written through a temporary file and replaced in one step. Returns (added contexts,
+    skipped)."""
     target, source = Path(target), Path(source)
     new = _load(source) or {}
     current = _load(target)
     existing = current is not None
     if current is None:
         current = {}
-    merged = {"apiVersion": current.get("apiVersion") or new.get("apiVersion") or "v1",
-              "kind": current.get("kind") or "Config", "preferences": current.get("preferences") or {}}
-    added, skipped = [], []
-    for section in ("clusters", "users", "contexts"):
-        have = [item for item in (current.get(section) or []) if isinstance(item, dict)]
-        names = {item.get("name") for item in have}
-        for item in (new.get(section) or []):
-            if not isinstance(item, dict) or not item.get("name"):
+    merged = dict(current)
+    merged.update({"apiVersion": current.get("apiVersion") or new.get("apiVersion") or "v1",
+                   "kind": current.get("kind") or "Config", "preferences": current.get("preferences") or {}})
+    old_contexts = _dicts(current, "contexts")
+    names = {item.get("name") for item in old_contexts}
+    contexts, added, adding, skipped = list(old_contexts), [], [], []
+    for item in _dicts(new, "contexts"):
+        if not item.get("name"):
+            continue
+        if item["name"] in names:
+            skipped.append(item["name"])
+            continue
+        names.add(item["name"])
+        contexts.append(item)
+        added.append(item["name"])
+        adding.append(item)
+    for section, key in (("clusters", "cluster"), ("users", "user")):
+        have = _dicts(current, section)
+        wanted = {_names_used(context, key) for context in adding}
+        for item in _dicts(new, section):
+            name = item.get("name")
+            if not name:
                 continue
-            if item["name"] in names:
-                if section == "contexts":
-                    skipped.append(item["name"])
-                continue
-            have.append(item)
-            names.add(item["name"])
-            if section == "contexts":
-                added.append(item["name"])
+            index = next((i for i, old in enumerate(have) if old.get("name") == name), None)
+            if index is None:
+                have.append(item)
+            elif name in wanted and have[index] != item:
+                user = next((c.get("name") for c in old_contexts if _names_used(c, key) == name), None)
+                if user is not None:
+                    raise CloudError(f"{target} already has a different {key} named '{name}', used by the context '{user}'. "
+                                     "Nothing was changed.")
+                have[index] = item
         merged[section] = have
+    merged["contexts"] = contexts
     merged["current-context"] = current.get("current-context") or (added[0] if added else "")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    real = Path(os.path.realpath(target))  # a symlinked kubeconfig (dotfiles) stays a link
+    real.parent.mkdir(parents=True, exist_ok=True)
     content = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True).encode("utf-8")
     if backup and existing:
         _private_replace(Path(f"{target}.bak"), target.read_bytes())
-    _private_replace(target, content)
+    _private_replace(real, content)
     return added, skipped
 
 
@@ -114,7 +144,7 @@ def remove_contexts(target, names, backup=True):
     """Remove the contexts `names` from the kubeconfig `target` (#815), with the clusters and users that only those contexts
     used; entries another context still names stay. A removed current-context moves to the first remaining context (or "").
     Nothing is revoked anywhere: only the file changes. The file is first copied to `<target>.bak`, then written privately
-    in one step, as merge_into does. Returns the removed context names (empty, and the file untouched, when none is there)."""
+    in one step, behind a symlink too, as merge_into does. Returns the removed context names (empty, and the file untouched, when none is there)."""
     target = Path(target)
     current = _load(target)
     if current is None:
@@ -140,7 +170,7 @@ def remove_contexts(target, names, backup=True):
     content = yaml.safe_dump(current, sort_keys=False, allow_unicode=True).encode("utf-8")
     if backup:
         _private_replace(Path(f"{target}.bak"), target.read_bytes())
-    _private_replace(target, content)
+    _private_replace(Path(os.path.realpath(target)), content)
     return [item["name"] for item in removed]
 
 

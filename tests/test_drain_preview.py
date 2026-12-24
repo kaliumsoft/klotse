@@ -1,5 +1,12 @@
+from types import SimpleNamespace
+
+from PySide6.QtWidgets import QDialog
+from kubernetes.client.exceptions import ApiException
+
 from klotse.k8s import drain_plan as dp
+from klotse.k8s.client import KubeService
 from klotse.ui.node_dialogs import DrainDialog
+from klotse.ui.workspace import ClusterWorkspace
 
 
 def pod(name, ns="shop", owner=None, labels=None, phase="Running", annotations=None, volumes=None):
@@ -65,6 +72,48 @@ def test_dialog_previews_and_rerenders_with_the_options(qtbot):
     assert "shop/web: evicted" in text and "REFUSED" in text and "shop/lone" in text
     dialog.force.setChecked(True)
     assert "REFUSED" not in dialog.preview_text.toPlainText() and asked == [1]
+
+
+def test_dialog_says_when_the_budgets_could_not_be_read(qtbot):
+    said = "PodDisruptionBudgets could not be read"
+    for budgets, shown in ((None, True), ([], False)):
+        dialog = DrainDialog("ctx", "n1", preview_loader=lambda ok, bad: ok(([pod("web", owner="ReplicaSet")], budgets)))
+        qtbot.addWidget(dialog)
+        dialog.preview_button.click()
+        assert (said in dialog.preview_text.toPlainText()) == shown
+        dialog.force.setChecked(True)
+        assert (said in dialog.preview_text.toPlainText()) == shown
+
+
+def test_drain_of_two_nodes_says_when_the_budgets_could_not_be_read(qtbot, monkeypatch):
+    shown = []
+
+    def look(dialog):
+        dialog.load_preview()
+        shown.append(dialog.preview_text.toPlainText())
+        return QDialog.Rejected
+
+    monkeypatch.setattr(DrainDialog, "exec", look)
+    service = SimpleNamespace(drain_preview_data=lambda node: ([pod(f"on-{node}", owner="ReplicaSet")], None))
+    ws = ClusterWorkspace(service, "ctx")
+    qtbot.addWidget(ws)
+    ws._run = lambda fn, done, *args, **kwargs: done(fn(*args))
+    ws.drain_nodes([SimpleNamespace(name="n1"), SimpleNamespace(name="n2")])
+    [text] = shown
+    assert "PodDisruptionBudgets could not be read" in text and "shop/on-n1" in text and "shop/on-n2" in text
+
+
+def test_unreadable_budgets_are_not_the_same_as_none(monkeypatch):
+    service = KubeService()
+    monkeypatch.setattr(service, "list_node_pods", lambda node: [])
+    monkeypatch.setattr(service, "list_resource", lambda key: [])
+    assert service.drain_preview_data("n1") == ([], [])
+
+    def forbidden(key):
+        raise ApiException(status=403)
+
+    monkeypatch.setattr(service, "list_resource", forbidden)
+    assert service.drain_preview_data("n1") == ([], None)
 
 
 def test_dialog_shows_a_failed_preview_and_works_without_a_loader(qtbot):

@@ -211,6 +211,9 @@ def open_terminal(argv, mac_terminal="Terminal", variables=None):
         except subprocess.CalledProcessError as error:
             Path(script_path).unlink(missing_ok=True)
             raise RuntimeError(f"Could not open {mac_terminal}: {error.stderr or error}") from error
+        except subprocess.TimeoutExpired as error:
+            Path(script_path).unlink(missing_ok=True)  # it may hold exported credentials
+            raise RuntimeError(f"Could not open {mac_terminal}: it did not answer within {error.timeout} seconds") from None
     else:
         for terminal, args in (("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]),
                                ("konsole", ["-e"]), ("xterm", ["-e"])):

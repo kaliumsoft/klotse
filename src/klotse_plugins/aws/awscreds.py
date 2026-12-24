@@ -19,7 +19,6 @@ from datetime import datetime
 from klotse.k8s.aws_config import mfa_serial, sign_in_argv, sso_login_argv  # noqa: F401 (shared with the core sign-in)
 
 REFRESH_BEFORE_S = 300  # credentials are fetched again this long before they expire
-DEFAULT_LIFETIME_S = 900  # for credentials that say nothing about their expiry (static keys never expire)
 
 
 class CredentialsError(Exception):

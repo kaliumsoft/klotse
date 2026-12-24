@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QLabel, QMessageBox, Q
                                QTextBrowser, QVBoxLayout)
 
 from . import theme
+from .apply_model import load_yaml
 from .manifest import dump_manifest
 from .schema_help import SchemaHelper
 from .dialog_sizing import resize_dialog
@@ -68,7 +69,7 @@ class EditDialog(QDialog):
     def _parse(self):
         """The manifest in the text, or None after telling the user what is wrong with it."""
         try:
-            body = yaml.safe_load(self.editor.toPlainText())
+            body = load_yaml(self.editor.toPlainText())
             if not isinstance(body, dict) or not (body.get("metadata") or {}).get("name"):
                 raise ValueError("Manifest must be a mapping with metadata.name")
         except (yaml.YAMLError, ValueError) as e:

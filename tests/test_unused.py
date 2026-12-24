@@ -56,6 +56,24 @@ def test_what_the_cluster_itself_uses_is_never_listed():
     assert names(unused.find_unused(data)) == [("PersistentVolumeClaim", "shop", "data-db-x"), ("PersistentVolumeClaim", "shop", "data-other-0")]
 
 
+def test_secrets_of_volume_drivers_and_ephemeral_containers_are_used():
+    drivers = ("cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos")
+    volumes = [{"csi": {"driver": "x", "nodePublishSecretRef": {"name": "s-csi"}}}, {"azureFile": {"secretName": "s-azure"}}]
+    volumes += [{driver: {"secretRef": {"name": f"s-{driver}"}}} for driver in drivers]
+    used = ["s-csi", "s-azure", "s-debug-env", "s-debug-from", *(f"s-{driver}" for driver in drivers)]
+    debug = {"name": "dbg", "env": [{"name": "X", "valueFrom": {"secretKeyRef": {"name": "s-debug-env"}}}],
+             "envFrom": [{"secretRef": {"name": "s-debug-from"}}]}
+    data = {"secrets": [obj(n) for n in (*used, "s-free")], "pods": [pod("a", volumes=volumes, ephemeralContainers=[debug])]}
+    assert names(unused.find_unused(data)) == [("Secret", "shop", "s-free")]
+
+
+def test_the_claim_of_a_generic_ephemeral_volume_is_used_while_its_pod_exists():
+    data = {"pvcs": [obj("web-scratch"), obj("gone-scratch"), obj("web-scratch", "other")],
+            "pods": [pod("web", volumes=[{"name": "scratch", "ephemeral": {"volumeClaimTemplate": {"spec": {}}}}])]}
+    assert names(unused.find_unused(data)) == [("PersistentVolumeClaim", "other", "web-scratch"),
+                                               ("PersistentVolumeClaim", "shop", "gone-scratch")]
+
+
 def test_notes_say_who_owns_or_manages_an_unused_object():
     data = {"configmaps": [obj("a", ownerReferences=[{"kind": "Certificate", "name": "web"}]),
                            obj("b", annotations={"meta.helm.sh/release-name": "traefik"}), obj("c"), obj("d", ns="kube-system")]}

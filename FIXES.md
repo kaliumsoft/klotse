@@ -25,9 +25,10 @@ About a third of the codebase was read.
 
 ## Important
 
-- [ ] **1. Terminal input can freeze the app.** `ui/pty_session.py:103` writes to the pty on the GUI thread (wired at
+- [x] **1. Terminal input can freeze the app.** `ui/pty_session.py:103` writes to the pty on the GUI thread (wired at
   `ui/embedded_terminal.py:132`). A large paste into a program that is not reading stdin can block `os.write` and hang the
   window. Not reproduced on a real run. Fix: write from a thread with a bounded queue.
+  Fixed: a writer thread per session writes (the queue is not bounded). Offline tests only.
 - [ ] **2. `pty.fork()` in a multithreaded Qt process.** `ui/pty_session.py:56` forks, then runs Python (`execvpe` PATH
   search) in the child. If another thread held a lock at fork time, the child deadlocks as a copy of the GUI process. Fix:
   `subprocess.Popen` with `pty.openpty()` and `start_new_session=True`.
@@ -80,7 +81,7 @@ About a third of the codebase was read.
 - [ ] **File copy** (`ui/file_copy.py`): `_tick` walks the download folder on the GUI thread every second. `posixpath` is
   imported but unused.
 - [ ] **macOS terminal:** `_mac_session_command` is computed and then overwritten (`ui/terminal.py:164`, `:184`). A
-  `TimeoutExpired` or missing `osascript` leaves the temp script behind.
+  missing `osascript` leaves the temp script behind (after a `TimeoutExpired` it is now deleted).
 - [ ] **Linux/Windows terminal:** `Popen` objects are never reaped (`ui/terminal.py:156`, `:198`).
 - [ ] **Windows pty read loop:** `continue` on empty data may spin (`ui/pty_session.py:77`). Unconfirmed: what pywinpty
   returns there was not checked.

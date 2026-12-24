@@ -3,6 +3,17 @@ from dataclasses import dataclass, field
 from kubernetes.utils import parse_quantity
 
 
+def _quantity(owner, kind, name):
+    """owner["resources"][kind][name] as a number; None when unset or not a quantity."""
+    value = ((owner.get("resources") or {}).get(kind) or {}).get(name)
+    if not value:
+        return None
+    try:
+        return float(parse_quantity(value))
+    except (ValueError, ArithmeticError):
+        return None
+
+
 @dataclass
 class NamespaceRow:
     name: str
@@ -28,24 +39,26 @@ class PodRow:
 
     @property
     def resources(self):
-        """(cpu_req, cpu_lim, mem_req, mem_lim): cores and MiB summed over regular containers, 0 = not set.
+        """(cpu_req, cpu_lim, mem_req, mem_lim): cores and MiB of what runs together, 0 = not set.
 
-        Parsed lazily from the manifest the first time a request/limit column is read, so hidden columns
-        cost nothing. A container without a value adds nothing; rows without a manifest give zeros.
+        Summed over the containers and the restartable init sidecars (restartPolicy Always), which the usage from
+        metrics-server includes; ordinary init containers and pod overhead are not in that usage. A pod-level
+        `spec.resources` value replaces the sum for its resource. (`capacity.effective_requests` answers what the
+        scheduler reserves instead.) Parsed lazily from the manifest the first time a request/limit column is read, so
+        hidden columns cost nothing. A container without a value adds nothing; rows without a manifest give zeros.
         """
         if self._resources is None:
-            totals = {("requests", "cpu"): 0.0, ("limits", "cpu"): 0.0,
-                      ("requests", "memory"): 0.0, ("limits", "memory"): 0.0}
-            for container in ((self.raw or {}).get("spec") or {}).get("containers") or []:
-                for kind, name in totals:
-                    value = ((container.get("resources") or {}).get(kind) or {}).get(name)
-                    if value:
-                        try:
-                            amount = float(parse_quantity(value))
-                        except (ValueError, ArithmeticError):
-                            continue
-                        totals[(kind, name)] += amount / 2**20 if name == "memory" else amount
-            self._resources = tuple(totals.values())
+            spec = (self.raw or {}).get("spec") or {}
+            running = [*(spec.get("containers") or []),
+                       *(c for c in spec.get("initContainers") or [] if c.get("restartPolicy") == "Always")]
+            totals = []
+            for name, unit in (("cpu", 1), ("memory", 2**20)):
+                for kind in ("requests", "limits"):
+                    amount = _quantity(spec, kind, name)
+                    if amount is None:
+                        amount = sum((_quantity(c, kind, name) or 0.0 for c in running), 0.0)
+                    totals.append(amount / unit)
+            self._resources = tuple(totals)
         return self._resources
 
     cpu_req = property(lambda self: self.resources[0])

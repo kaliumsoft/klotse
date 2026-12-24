@@ -108,6 +108,73 @@ def test_a_refused_namespace_is_named_in_the_status_line(qtbot):
     assert any("not read: data (" in text and "Forbidden" in text for text in seen), seen
 
 
+def test_the_table_keeps_naming_the_refused_namespaces_while_the_list_is_partial(qtbot):
+    refused = ["data"]
+
+    def list_pods(namespace, **options):
+        if namespace in refused:
+            raise RuntimeError('(403) Reason: Forbidden')
+        return [pod("web", namespace)]
+    ws = make_ws(qtbot, list_pods=list_pods)
+    reads = capture_loads(ws)
+    status = ws.pod_table.status
+    ws._tick_namespace("shop")
+    ws._tick_namespace("data")
+
+    def answer(load):
+        fn, done, args = load
+        done(fn(*args))
+    answer(reads[-1])
+    assert "not read: data (Refused: you may not list Pods" in status.text()
+
+    ws._pod_pager = NS(done=False, loaded=1, total=3, busy=False)  # with a pager: both notes
+    ws._update_pod_paging()
+    assert "not read: data" in status.text() and "showing the first 1 of 3" in status.text()
+    ws.pod_table.append_rows([pod("more", "shop")])  # Load more
+    ws._update_pod_paging()
+    assert "not read: data" in status.text()
+
+    ws.load_view("pods")  # a refresh of the same scope that fails: the partial rows stay up
+    ws.pod_table.set_error("boom")
+    assert "Refresh failed" in status.text() and "not read: data" in status.text()
+
+    refused.clear()
+    ws._loading.clear()
+    ws.load_view("pods")
+    answer(reads[-1])  # a complete load
+    assert "not read" not in status.text()
+
+    refused.append("data")
+    ws.load_view("pods")
+    old = reads[-1]
+    ws._apply_picked("shop")  # another scope
+    ws.load_view("pods")
+    refused.clear()
+    answer(reads[-1])
+    refused.append("data")
+    answer(old)  # late answer of the abandoned scope
+    assert "not read" not in status.text() and ws._pods_refused == ()
+
+
+def test_another_namespace_drops_the_note_before_its_answer(qtbot):
+    ws = make_ws(qtbot)
+    reads = capture_loads(ws)
+    ws._tick_namespace("shop")
+    ws._tick_namespace("data")
+    ws._pods_refused = (("data", "Refused"),)
+    ws._update_pod_paging()
+    ws._apply_picked("shop")
+    ws.load_view("pods")
+    assert reads and ws.pod_table.paging_note == ""
+
+
+def test_many_refused_namespaces_are_named_briefly(qtbot):
+    ws = make_ws(qtbot)
+    ws._pods_refused = tuple((f"ns{n}", "Refused: no. More detail") for n in range(5))
+    ws._update_pod_paging()
+    assert ws.pod_table.paging_note == "not read: ns0, ns1, ns2 and 2 more (Refused: no)"
+
+
 def test_a_tick_zone_is_the_left_edge_of_a_row_only(qtbot):
     from PySide6.QtCore import QEvent, QPointF
     from PySide6.QtGui import QMouseEvent

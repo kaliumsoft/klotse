@@ -163,6 +163,20 @@ def test_edit_new_and_delete_go_through_the_custom_object_calls(qtbot, monkeypat
     qtbot.waitUntil(lambda: not ws._workers)
 
 
+def test_deleting_several_asks_once_and_deletes_each_with_its_uid(qtbot, monkeypatch):
+    calls, asked = [], []
+    ws = make_ws(qtbot, delete_custom=lambda *a: calls.append(a))
+    ws.refresh = lambda: None
+    ws._gateway_found(resources())
+    table = ws.views[ws._custom_view(gw.GROUP, "v1", "gateways", "Gateway", True)][0]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: asked.append(a) or QMessageBox.Yes)
+    rows = [SimpleNamespace(name=n, namespace="infra", raw={"metadata": {"uid": "u-" + n}}) for n in ("a", "b")]
+    table.bulk_requested.emit("Gateway", "delete", rows)  # what the row menu's "Delete 2…" sends
+    qtbot.waitUntil(lambda: len(calls) == 2, timeout=30000)
+    assert len(asked) == 1
+    assert calls == [(gw.GROUP, "v1", "gateways", True, "infra", n, "u-" + n) for n in ("a", "b")]
+
+
 def test_new_starts_from_the_skeleton_in_the_chosen_namespace(qtbot, monkeypatch):
     ws = make_ws(qtbot)
     ws._gateway_found(resources())

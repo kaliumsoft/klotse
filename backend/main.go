@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -35,6 +38,7 @@ const (
 	maxPrometheusBody = 64 << 20
 	maxConcurrent     = 8 // requests run at once for all clusters; overview_backend.TOTAL must match
 	maxWatches        = 16
+	maxRequest        = 8 << 20 // one request line; overview_backend.MAX_REQUEST must match
 )
 
 type request struct {
@@ -115,6 +119,7 @@ type response struct {
 	Items           *[]json.RawMessage `json:"items,omitempty"`
 	Object          json.RawMessage    `json:"object,omitempty"`
 	Error           string             `json:"error,omitempty"`
+	Message         string             `json:"message,omitempty"` // the server's sentence from a Kubernetes Status
 	Status          int32              `json:"status,omitempty"`
 	WatchType       string             `json:"watchType,omitempty"`
 	ResourceVersion string             `json:"resourceVersion,omitempty"`
@@ -361,7 +366,7 @@ func workloadCounts(ctx context.Context, client *coreclient.CoreV1Client, req re
 			if next != "" {
 				query.Param("continue", next)
 			}
-			data, err := query.DoRaw(ctx)
+			data, err := rawBody(ctx, query)
 			if err != nil {
 				return nil, err
 			}
@@ -411,7 +416,7 @@ func listResources(ctx context.Context, client *coreclient.CoreV1Client, req req
 				query.Param(key, value)
 			}
 		}
-		data, err := query.DoRaw(ctx)
+		data, err := rawBody(ctx, query)
 		if err != nil {
 			return nil, err
 		}
@@ -467,8 +472,8 @@ func watchResource(ctx context.Context, client *coreclient.CoreV1Client, req req
 	}
 	resourceVersion := req.ResourceVersion
 	if resourceVersion == "" {
-		data, err := client.RESTClient().Get().AbsPath(path).Param("limit", "1").
-			SetHeader("Accept", acceptList).DoRaw(ctx)
+		data, err := rawBody(ctx, client.RESTClient().Get().AbsPath(path).Param("limit", "1").
+			SetHeader("Accept", acceptList))
 		if err != nil {
 			setAPIError(out, err, "Go overview could not read the initial watch version")
 			return
@@ -519,7 +524,17 @@ func setAPIError(out *response, err error, message string) {
 	var status *apierrors.StatusError
 	if errors.As(err, &status) {
 		out.Status = status.ErrStatus.Code
+		out.Message = status.ErrStatus.Message
 	}
+}
+
+// rawBody is DoRaw that keeps the server's Status sentence, which DoRaw and Raw drop.
+func rawBody(ctx context.Context, request *rest.Request) ([]byte, error) {
+	result := request.Do(ctx)
+	if err := result.Error(); err != nil {
+		return nil, err
+	}
+	return result.Raw()
 }
 
 func validRequestPath(path string) bool {
@@ -645,9 +660,9 @@ func readAuthorizationReview(ctx context.Context, kube *coreclient.CoreV1Client,
 	if err != nil {
 		return nil, err
 	}
-	data, err := kube.RESTClient().Post().AbsPath(path).
+	data, err := rawBody(ctx, kube.RESTClient().Post().AbsPath(path).
 		SetHeader("Accept", "application/json").SetHeader("Content-Type", "application/json").
-		Timeout(timeout).Body(body).DoRaw(ctx)
+		Timeout(timeout).Body(body))
 	if err == nil && !json.Valid(data) {
 		return nil, errors.New("invalid authorization review JSON")
 	}
@@ -698,10 +713,8 @@ func streamPodLog(input io.Reader, output *bufio.Writer) int {
 		TailLines: req.StreamTailLines}
 	stream, err := client.Pods(req.Namespace).GetLogs(req.Name, options).Stream(context.Background())
 	if err != nil {
-		out := response{Version: protocol, ID: req.ID, Error: "Go overview could not open Pod log stream"}
-		if status, ok := err.(apierrors.APIStatus); ok {
-			out.Status = status.Status().Code
-		}
+		out := response{Version: protocol, ID: req.ID}
+		setAPIError(&out, err, "Go overview could not open Pod log stream")
 		return writeStreamHeader(output, out)
 	}
 	defer stream.Close()
@@ -738,6 +751,14 @@ func writeStreamHeader(output *bufio.Writer, out response) int {
 	return 0
 }
 
+// client-go's exec login cache key depends on the order, so a random one would sign in again.
+func appendSorted(env []clientapi.ExecEnvVar, added map[string]string) []clientapi.ExecEnvVar {
+	for _, name := range slices.Sorted(maps.Keys(added)) {
+		env = append(env, clientapi.ExecEnvVar{Name: name, Value: added[name]})
+	}
+	return env
+}
+
 func newCoreClient(req request, timeout time.Duration) (*coreclient.CoreV1Client, error) {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	rules.ExplicitPath = req.Kubeconfig
@@ -753,10 +774,7 @@ func newCoreClient(req request, timeout time.Duration) (*coreclient.CoreV1Client
 				env = append(env, entry)
 			}
 		}
-		for name, value := range req.ExecEnv {
-			env = append(env, clientapi.ExecEnvVar{Name: name, Value: value})
-		}
-		cfg.ExecProvider.Env = env
+		cfg.ExecProvider.Env = appendSorted(env, req.ExecEnv)
 	}
 	cfg.Timeout = timeout
 	client, err := coreclient.NewForConfig(cfg)
@@ -1068,7 +1086,10 @@ func handle(ctx context.Context, req request) response {
 		return out
 	}
 	clientTimeout := 30 * time.Second
-	if req.Resource == "prometheus-get" {
+	switch req.Resource {
+	case "openapi", "resource-table", "pod-log", "server-metrics":
+		clientTimeout = 60 * time.Second
+	case "prometheus-get":
 		clientTimeout = time.Duration(req.TimeoutSeconds) * time.Second
 	}
 	client, err := newCoreClient(req, clientTimeout)
@@ -1113,7 +1134,7 @@ func handle(ctx context.Context, req request) response {
 	if req.Resource == "resource-apply" {
 		path := resourcePath(req) + "/" + req.Name
 		patch := client.RESTClient().Patch(types.ApplyPatchType).AbsPath(path).
-			Param("fieldManager", req.FieldManager).Body(req.Manifest)
+			Param("fieldManager", req.FieldManager).Body([]byte(req.Manifest))
 		if req.DryRun {
 			patch = patch.Param("dryRun", "All")
 		}
@@ -1124,7 +1145,7 @@ func handle(ctx context.Context, req request) response {
 	}
 	if req.Resource == "deployment-rollback" {
 		path := resourcePath(req) + "/" + req.Name
-		if err = client.RESTClient().Patch(types.JSONPatchType).AbsPath(path).Body(req.Patch).Do(ctx).Error(); err != nil {
+		if err = client.RESTClient().Patch(types.JSONPatchType).AbsPath(path).Body([]byte(req.Patch)).Do(ctx).Error(); err != nil {
 			setAPIError(&out, err, "Go could not roll back the Deployment")
 		}
 		return out
@@ -1178,7 +1199,7 @@ func handle(ctx context.Context, req request) response {
 		}
 		path += "/" + req.Plural + "/" + req.Name
 		var result []byte
-		if result, err = client.RESTClient().Delete().AbsPath(path).Body(options).Timeout(15 * time.Second).Do(ctx).Raw(); err != nil {
+		if result, err = rawBody(ctx, client.RESTClient().Delete().AbsPath(path).Body(options).Timeout(15*time.Second)); err != nil {
 			setAPIError(&out, err, "Go could not delete the custom resource")
 		} else {
 			out.Object = result
@@ -1191,8 +1212,8 @@ func handle(ctx context.Context, req request) response {
 			path += "/namespaces/" + req.Namespace
 		}
 		path += "/" + req.Plural
-		result, createErr := client.RESTClient().Post().AbsPath(path).Body(req.Manifest).
-			Timeout(30 * time.Second).Do(ctx).Raw()
+		result, createErr := rawBody(ctx, client.RESTClient().Post().AbsPath(path).Body([]byte(req.Manifest)).
+			Timeout(30*time.Second))
 		if createErr != nil {
 			setAPIError(&out, createErr, "Go could not create the custom resource")
 		} else {
@@ -1216,8 +1237,8 @@ func handle(ctx context.Context, req request) response {
 			path += "/namespaces/" + req.Namespace
 		}
 		path += "/" + req.Plural + "/" + req.Name
-		result, replaceErr := client.RESTClient().Put().AbsPath(path).Body(req.Manifest).
-			Timeout(15 * time.Second).Do(ctx).Raw()
+		result, replaceErr := rawBody(ctx, client.RESTClient().Put().AbsPath(path).Body([]byte(req.Manifest)).
+			Timeout(15*time.Second))
 		if replaceErr != nil {
 			setAPIError(&out, replaceErr, "Go could not replace the custom resource")
 		} else {
@@ -1256,8 +1277,8 @@ func handle(ctx context.Context, req request) response {
 			path += "/namespaces/" + req.Namespace
 		}
 		path += "/" + route.plural + "/" + req.Name
-		result, replaceErr := client.RESTClient().Put().AbsPath(path).Body(req.Manifest).
-			Timeout(30 * time.Second).Do(ctx).Raw()
+		result, replaceErr := rawBody(ctx, client.RESTClient().Put().AbsPath(path).Body([]byte(req.Manifest)).
+			Timeout(30*time.Second))
 		if replaceErr != nil {
 			setAPIError(&out, replaceErr, "Go could not replace the resource")
 		} else {
@@ -1275,8 +1296,8 @@ func handle(ctx context.Context, req request) response {
 			path += "/namespaces/" + req.Namespace
 		}
 		path += "/" + route.plural
-		result, createErr := client.RESTClient().Post().AbsPath(path).Body(req.Manifest).
-			Timeout(30 * time.Second).Do(ctx).Raw()
+		result, createErr := rawBody(ctx, client.RESTClient().Post().AbsPath(path).Body([]byte(req.Manifest)).
+			Timeout(30*time.Second))
 		if createErr != nil {
 			setAPIError(&out, createErr, "Go could not create the resource")
 		} else {
@@ -1295,25 +1316,6 @@ func handle(ctx context.Context, req request) response {
 		if err = client.RESTClient().Patch(types.MergePatchType).AbsPath(path).Body(patch).
 			Timeout(30 * time.Second).Do(ctx).Error(); err != nil {
 			setAPIError(&out, err, "Go could not restart the workload")
-		}
-		return out
-	}
-	if req.Resource == "resource-replace" {
-		route, _ := replacementRoute(req.Kind)
-		path := "/apis/" + route.group + "/" + route.version
-		if route.group == "" {
-			path = "/api/" + route.version
-		}
-		if route.namespaced {
-			path += "/namespaces/" + req.Namespace
-		}
-		path += "/" + route.plural + "/" + req.Name
-		result, replaceErr := client.RESTClient().Put().AbsPath(path).Body(req.Manifest).
-			Timeout(30 * time.Second).Do(ctx).Raw()
-		if replaceErr != nil {
-			setAPIError(&out, replaceErr, "Go could not replace the resource")
-		} else {
-			out.Object = result
 		}
 		return out
 	}
@@ -1376,15 +1378,15 @@ func handle(ctx context.Context, req request) response {
 		out.Events, err = summarizeEvents(ctx, client.Events(req.Namespace), req)
 	} else if req.Resource == "node-metrics" {
 		resource = "Node metrics"
-		out.Metrics, err = client.RESTClient().Get().AbsPath("/apis/metrics.k8s.io/v1beta1/nodes").
-			Timeout(10 * time.Second).DoRaw(ctx)
+		out.Metrics, err = rawBody(ctx, client.RESTClient().Get().AbsPath("/apis/metrics.k8s.io/v1beta1/nodes").
+			Timeout(10*time.Second))
 	} else if req.Resource == "server-metrics" {
 		resource = "API server metrics"
 		out.Text, err = serverMetrics(ctx, client)
 	} else if req.Resource == "server-version" {
 		resource = "Server version"
-		out.Object, err = client.RESTClient().Get().AbsPath("/version").
-			SetHeader("Accept", "application/json").Timeout(15 * time.Second).DoRaw(ctx)
+		out.Object, err = rawBody(ctx, client.RESTClient().Get().AbsPath("/version").
+			SetHeader("Accept", "application/json").Timeout(15*time.Second))
 		if err == nil && !json.Valid(out.Object) {
 			out.Object = nil
 			err = errors.New("invalid server version JSON")
@@ -1403,7 +1405,7 @@ func handle(ctx context.Context, req request) response {
 			path = "/openapi/v3" + path
 			timeout = 60 * time.Second
 		}
-		out.Object, err = client.RESTClient().Get().AbsPath(path).SetHeader("Accept", "application/json").Timeout(timeout).DoRaw(ctx)
+		out.Object, err = rawBody(ctx, client.RESTClient().Get().AbsPath(path).SetHeader("Accept", "application/json").Timeout(timeout))
 		if err == nil && !json.Valid(out.Object) {
 			out.Object = nil
 			err = errors.New("invalid JSON document")
@@ -1420,7 +1422,7 @@ func handle(ctx context.Context, req request) response {
 				query.Param(key, value)
 			}
 		}
-		out.Object, err = query.DoRaw(ctx)
+		out.Object, err = rawBody(ctx, query)
 		if err == nil && !json.Valid(out.Object) {
 			out.Object = nil
 			err = errors.New("invalid Pod page JSON")
@@ -1441,7 +1443,7 @@ func handle(ctx context.Context, req request) response {
 			}
 		}
 		var data []byte
-		data, err = query.Timeout(60 * time.Second).DoRaw(ctx)
+		data, err = rawBody(ctx, query.Timeout(60*time.Second))
 		if err == nil {
 			var table struct {
 				Kind     string          `json:"kind"`
@@ -1468,8 +1470,8 @@ func handle(ctx context.Context, req request) response {
 		if req.Group == "metrics.k8s.io" {
 			timeout = 10 * time.Second
 		}
-		out.Object, err = client.RESTClient().Get().AbsPath(resourcePath(req) + "/" + req.Name).
-			Timeout(timeout).DoRaw(ctx)
+		out.Object, err = rawBody(ctx, client.RESTClient().Get().AbsPath(resourcePath(req)+"/"+req.Name).
+			Timeout(timeout))
 	} else if req.Resource == "resource-list" {
 		resource = "Resources"
 		out.Items, err = listResources(ctx, client, req, &out.Continue)
@@ -1480,11 +1482,7 @@ func handle(ctx context.Context, req request) response {
 		out.Summary, err = summarize(ctx, client.Pods(req.Namespace), req.PageSize)
 	}
 	if err != nil {
-		out.Error = "Go overview could not list " + resource
-		var status *apierrors.StatusError
-		if errors.As(err, &status) {
-			out.Status = status.ErrStatus.Code
-		}
+		setAPIError(&out, err, "Go overview could not list "+resource)
 	}
 	return out
 }
@@ -1493,7 +1491,7 @@ func serve(input io.Reader, output io.Writer) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	scanner := bufio.NewScanner(input)
-	scanner.Buffer(make([]byte, 4096), 1<<20)
+	scanner.Buffer(make([]byte, 4096), maxRequest)
 	var write sync.Mutex
 	slots := make(chan struct{}, maxConcurrent)
 	watches := make(chan struct{}, maxWatches)
