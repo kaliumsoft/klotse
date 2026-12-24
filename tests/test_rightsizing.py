@@ -70,6 +70,29 @@ def test_finished_pods_are_ignored_and_attention_comes_first():
     assert rows[0]["cpu_verdict"] == rs.NEAR and rs.needs_attention(rows[0]) and not rs.needs_attention(rows[1])
 
 
+def with_spec(used=(0.6, 100.0), **spec):
+    return PodRow("p", "shop", "1/1", "Running", 0, "n1", "1d", {"metadata": {"name": "p"}, "spec": spec}, *used)
+
+
+def container(request, limit, **extra):
+    return {"resources": {"requests": {"cpu": request}, "limits": {"cpu": limit}}, **extra}
+
+
+def test_restartable_sidecars_count_and_ordinary_init_containers_do_not():
+    pod_row = with_spec(containers=[container("100m", "200m")],
+                        initContainers=[container("1", "2", restartPolicy="Always"), container("4", "8")],
+                        overhead={"cpu": "500m"})
+    row = rs.analyze([pod_row])[0]
+    assert abs(row["cpu_req"] - 1.1) < 1e-9 and abs(row["cpu_lim"] - 2.2) < 1e-9
+    assert row["cpu_verdict"] == rs.OK
+
+
+def test_pod_level_resources_replace_the_sum_only_for_what_they_set():
+    pod_row = with_spec(containers=[{"resources": {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"cpu": "200m"}}}],
+                        resources={"requests": {"cpu": "2", "memory": "bogus"}, "limits": {"memory": "1Gi"}})
+    assert pod_row.resources == (2.0, 0.2, 64.0, 1024.0)
+
+
 def test_summary_text():
     assert rs.summary([]) == "No pods."
     no_metrics = rs.analyze([pod("a", used=(-1.0, -1.0))])

@@ -94,16 +94,11 @@ def owned_by(obj, uid):
     return bool(uid) and any(o.get("uid") == uid for o in _meta(obj).get("ownerReferences") or [])
 
 
-def pod_template_spec(obj):
-    """The pod spec of a pod or of a workload's template."""
-    spec = _spec(obj)
-    return spec if "containers" in spec else ((spec.get("template") or {}).get("spec") or {})
-
-
 # ---- what a pod refers to ----------------------------------------------------------------------------------------
 def pod_references(spec):
     """{'ConfigMap': set, 'Secret': set, 'PersistentVolumeClaim': set, 'ServiceAccount': set} named by a pod spec: volumes
-    (incl. projected sources), env and envFrom of every container, image pull secrets and the service account."""
+    (incl. projected sources and the Secrets of volume drivers), env and envFrom of every container (incl. ephemeral
+    ones), image pull secrets and the service account."""
     found = {"ConfigMap": set(), "Secret": set(), "PersistentVolumeClaim": set(), "ServiceAccount": set()}
     for volume in spec.get("volumes") or []:
         if volume.get("configMap"):
@@ -112,12 +107,18 @@ def pod_references(spec):
             found["Secret"].add(volume["secret"].get("secretName", ""))
         if volume.get("persistentVolumeClaim"):
             found["PersistentVolumeClaim"].add(volume["persistentVolumeClaim"].get("claimName", ""))
+        if volume.get("azureFile"):
+            found["Secret"].add(volume["azureFile"].get("secretName", ""))
+        if volume.get("csi"):
+            found["Secret"].add((volume["csi"].get("nodePublishSecretRef") or {}).get("name", ""))
+        for driver in ("cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos"):
+            found["Secret"].add(((volume.get(driver) or {}).get("secretRef") or {}).get("name", ""))
         for source in ((volume.get("projected") or {}).get("sources")) or []:
             if source.get("configMap"):
                 found["ConfigMap"].add(source["configMap"].get("name", ""))
             if source.get("secret"):
                 found["Secret"].add(source["secret"].get("name", ""))
-    for container in (spec.get("containers") or []) + (spec.get("initContainers") or []):
+    for container in [c for key in ("containers", "initContainers", "ephemeralContainers") for c in spec.get(key) or []]:
         for source in container.get("envFrom") or []:
             if source.get("configMapRef"):
                 found["ConfigMap"].add(source["configMapRef"].get("name", ""))

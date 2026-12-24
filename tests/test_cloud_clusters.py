@@ -171,3 +171,77 @@ def test_failed_descriptor_wrap_closes_descriptor_and_removes_private_file(tmp_p
     with pytest.raises(OSError):
         os.fstat(descriptors[0])
     assert not list(tmp_path.iterdir())
+
+
+def _config(path, contexts=(), clusters=(), users=(), **extra):
+    """A kubeconfig from (name, cluster, user) contexts, (name, server) clusters and (name, token) users."""
+    data = {"apiVersion": "v1", "kind": "Config", **extra,
+            "clusters": [{"name": n, "cluster": {"server": s}} for n, s in clusters],
+            "users": [{"name": n, "user": {"token": t}} for n, t in users],
+            "contexts": [{"name": n, "context": {"cluster": c, "user": u}} for n, c, u in contexts]}
+    Path(path).write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return Path(path)
+
+
+def _entries(path):
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return ({c["name"]: c["cluster"]["server"] for c in data["clusters"]},
+            {u["name"]: u["user"]["token"] for u in data["users"]})
+
+
+def test_merge_replaces_a_leftover_cluster_and_user_that_no_context_uses(tmp_path):
+    target = _config(tmp_path / "config", clusters=[("prod", "https://a")], users=[("me", "old")])
+    source = _config(tmp_path / "piece.yaml", [("prod", "prod", "me")], [("prod", "https://b")], [("me", "new")])
+    assert cloud.merge_into(target, source) == (["prod"], [])
+    assert _entries(target) == ({"prod": "https://b"}, {"me": "new"})
+
+
+@pytest.mark.parametrize("kind,server,token", [("cluster", "https://b", "old"), ("user", "https://a", "new")])
+def test_merge_refuses_to_change_an_entry_an_existing_context_uses_and_writes_nothing(tmp_path, kind, server, token):
+    target = _config(tmp_path / "config", [("prod-a", "prod", "me")], [("prod", "https://a")], [("me", "old")])
+    source = _config(tmp_path / "piece.yaml", [("prod-b", "prod", "me")], [("prod", server)], [("me", token)])
+    before = target.read_bytes()
+    with pytest.raises(CloudError, match=f"different {kind} named .*context 'prod-a'. Nothing was changed"):
+        cloud.merge_into(target, source)
+    assert target.read_bytes() == before and not Path(f"{target}.bak").exists()
+
+
+def test_merge_keeps_an_equal_entry_that_an_existing_context_uses(tmp_path):
+    target = _config(tmp_path / "config", [("one", "prod", "me")], [("prod", "https://a")], [("me", "old")])
+    source = _config(tmp_path / "piece.yaml", [("two", "prod", "me")], [("prod", "https://a")], [("me", "old")])
+    assert cloud.merge_into(target, source) == (["two"], [])
+    assert _entries(target) == ({"prod": "https://a"}, {"me": "old"})
+
+
+@pytest.mark.parametrize("used", [True, False])
+def test_merge_leaves_the_entries_of_a_skipped_context_alone(tmp_path, used):
+    contexts = [("prod", "prod", "me")] if used else [("prod", "other", "other")]
+    target = _config(tmp_path / "config", contexts, [("prod", "https://a")], [("me", "old")])
+    source = _config(tmp_path / "piece.yaml", [("prod", "prod", "me")], [("prod", "https://b")], [("me", "new")])
+    assert cloud.merge_into(target, source) == ([], ["prod"])
+    assert _entries(target) == ({"prod": "https://a"}, {"me": "old"})
+
+
+def test_merge_keeps_the_other_top_level_keys_of_the_target(tmp_path):
+    extensions = [{"name": "tool", "extension": {"keep": "me"}}]
+    target = _config(tmp_path / "config", extensions=extensions)
+    cloud.merge_into(target, kubeconfig(tmp_path / "piece.yaml", ["demo"]))
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["extensions"] == extensions
+
+
+def test_a_symlinked_kubeconfig_stays_a_link_and_the_file_behind_it_is_written(tmp_path):
+    (tmp_path / "dotfiles").mkdir()
+    real = kubeconfig(tmp_path / "dotfiles" / "config", ["old"])
+    target = tmp_path / "config"
+    try:
+        target.symlink_to(real)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks cannot be created here")
+
+    def contexts():
+        return [c["name"] for c in yaml.safe_load(real.read_text(encoding="utf-8"))["contexts"]]
+
+    cloud.merge_into(target, kubeconfig(tmp_path / "piece.yaml", ["new"]))
+    assert target.is_symlink() and contexts() == ["old", "new"] and Path(f"{target}.bak").is_file()
+    assert cloud.remove_contexts(target, ["new"]) == ["new"]
+    assert target.is_symlink() and contexts() == ["old"]

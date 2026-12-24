@@ -7,7 +7,9 @@ import json
 from unittest.mock import Mock
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Queue
 from threading import Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,8 +17,10 @@ import pytest
 import yaml
 from kubernetes import client
 
+from klotse.k8s import overview_backend
 from klotse.k8s.client import KubeService
 from klotse.k8s.overview_backend import GoLogStream, OverviewBackend
+from klotse.ui.load_errors import describe
 
 
 @pytest.mark.skipif(not os.environ.get("KLOTSE_TEST_GO_BACKEND"), reason="build the optional Go backend first")
@@ -704,3 +708,158 @@ def test_go_log_stream_falls_back_when_helper_rejects_the_request():
 
     stream = GoLogStream(Process(), fallback=Fallback)
     assert b"".join(stream.stream(1024)) == b"python"
+
+
+class FakeHelper:
+    """Stands in for the helper process. `answer(request)` gives the fields of the reply, raw bytes, or b"" to die."""
+
+    def __init__(self, answer):
+        self.stdin = self.stdout = self
+        self.answer, self.requests, self.lines = answer, [], Queue()
+
+    def write(self, data):
+        request = json.loads(data)
+        self.requests.append(request)
+        reply = self.answer(request)
+        if isinstance(reply, dict):
+            reply = json.dumps({"version": 1, "id": request["id"], **reply}).encode() + b"\n"
+        self.lines.put(reply)
+
+    def readline(self, _limit):
+        return self.lines.get()
+
+    def kill(self):
+        self.lines.put(b"")
+
+    def flush(self):
+        pass
+
+    def wait(self):
+        return 0
+
+    def close(self):
+        pass
+
+
+def fake_backend(monkeypatch, *answers):
+    started, waiting = [], list(answers)
+
+    def popen(*_args, **_kwargs):
+        started.append(FakeHelper(waiting.pop(0)))
+        return started[-1]
+
+    monkeypatch.setattr(overview_backend.subprocess, "Popen", popen)
+    return OverviewBackend("helper"), started
+
+
+def version_answer(_request):
+    return {"object": {"gitVersion": "v1"}}
+
+
+@pytest.mark.parametrize("last_words", [b"", b"not JSON\n", b'{"version":2}\n'])
+def test_a_failed_helper_is_replaced_by_the_next_request(monkeypatch, last_words):
+    backend, started = fake_backend(monkeypatch, lambda _: last_words, version_answer)
+    with pytest.raises(RuntimeError, match="process stopped"):
+        backend.server_version("", "fake", {})
+    assert backend.server_version("", "fake", {}) == "v1"
+    backend.close()
+    with pytest.raises(RuntimeError, match="unavailable"):
+        backend.server_version("", "fake", {})
+    assert len(started) == 2
+
+
+def test_the_server_sentence_reaches_the_user(monkeypatch):
+    sentence = 'ConfigMap "x" is invalid: data: zu lang (höchstens 1)'
+    refused = {"status": 422, "error": "Go could not create the resource"}
+    backend, _ = fake_backend(monkeypatch, lambda request: (
+        {**refused, "message": sentence} if request["name"] == "x" else refused))
+    with pytest.raises(client.ApiException) as error:
+        backend.resource("", "fake", "demo", {}, "", "v1", "configmaps", "x")
+    assert error.value.status == 422
+    assert f"Server: {sentence}" in describe(str(error.value))[1]
+    with pytest.raises(client.ApiException) as silent:
+        backend.resource("", "fake", "demo", {}, "", "v1", "configmaps", "y")
+    assert not silent.value.body
+    backend.close()
+
+    class Process:
+        stdout = io.BytesIO(json.dumps({"version": 1, "id": 0, "status": 403, "message": sentence}).encode() + b"\n")
+
+        def poll(self):
+            return 1
+
+        def wait(self, **_kwargs):
+            return 1
+
+    with pytest.raises(client.ApiException) as log_error:
+        next(GoLogStream(Process()).stream(1024))
+    assert f"Server: {sentence}" in describe(str(log_error.value))[1]
+
+
+def test_a_request_over_one_mib_is_sent(monkeypatch):
+    backend, started = fake_backend(monkeypatch, lambda _: {})
+    manifest = {"data": {"a": "a" * (2 << 20)}}
+    backend.create_resource("", "fake", {}, "ConfigMap", "demo", manifest)
+    assert started[0].requests[0]["manifest"] == manifest
+    with pytest.raises(ValueError, match="size limit"):
+        backend.create_resource("", "fake", {}, "ConfigMap", "demo", {"a": "a" * overview_backend.MAX_REQUEST})
+    backend.close()
+
+
+@contextmanager
+def refusing_api(tmp_path):
+    """A fake API server that records each POST and refuses a ConfigMap named "bad"."""
+    posts = []
+
+    class API(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posts.append((self.path.split("?")[0], body))
+            status, answer = 201, body
+            if body["metadata"]["name"] == "bad":
+                status = 422
+                answer = {"kind": "Status", "apiVersion": "v1", "status": "Failure", "code": 422,
+                          "reason": "Invalid", "message": 'ConfigMap "bad" is invalid'}
+            data = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), API) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            kubeconfig = tmp_path / "config"
+            kubeconfig.write_text(yaml.safe_dump({
+                "apiVersion": "v1", "kind": "Config", "current-context": "fake",
+                "clusters": [{"name": "fake", "cluster": {"server": f"http://127.0.0.1:{server.server_port}"}}],
+                "contexts": [{"name": "fake", "context": {"cluster": "fake", "user": "fake"}}],
+                "users": [{"name": "fake", "user": {}}],
+            }), encoding="utf-8")
+            yield str(kubeconfig), posts
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.skipif(not os.environ.get("KLOTSE_TEST_GO_BACKEND"), reason="build the optional Go backend first")
+def test_go_create_reaches_the_api_server(tmp_path):
+    manifest = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "big", "namespace": "demo"},
+                "data": {"a": "a" * (2 << 20)}}
+    backend = OverviewBackend(os.environ["KLOTSE_TEST_GO_BACKEND"])
+    with refusing_api(tmp_path) as (kubeconfig, posts):
+        try:
+            assert backend.create_resource(kubeconfig, "fake", {}, "ConfigMap", "demo", manifest) == manifest
+            assert posts == [("/api/v1/namespaces/demo/configmaps", manifest)]
+            with pytest.raises(client.ApiException) as refused:
+                backend.create_resource(kubeconfig, "fake", {}, "ConfigMap", "demo",
+                                        {**manifest, "metadata": {"name": "bad", "namespace": "demo"}})
+            assert refused.value.status == 422
+            assert 'Server: ConfigMap "bad" is invalid' in describe(str(refused.value))[1]
+        finally:
+            backend.close()

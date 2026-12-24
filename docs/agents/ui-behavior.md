@@ -25,7 +25,7 @@
 
 ### Bulk actions
 
-- Extended selection. Right-clicking an unselected row selects only it; with 2+ rows only bulk actions show: Scale, Restart, Terminate/Force terminate, Cordon/Uncordon/Delete/Force delete, Drain N nodes (one kubectl command; overlapping drains blocked). One confirmation, one worker, failures listed at the end; node deletion keeps the UID precondition.
+- Extended selection. Right-clicking an unselected row selects only it; with 2+ rows only bulk actions show: Scale, Restart, Terminate/Force terminate, Cordon/Uncordon/Delete/Force delete, Drain N nodes (one kubectl command; overlapping drains blocked), and Delete for `DELETABLE_KINDS` and the Gateway API kinds (`_custom_kinds`), with the UID precondition. One confirmation, one worker, failures listed at the end; node deletion keeps the UID precondition.
 - Restart is a rollout restart (`restartedAt` on the pod template) after Yes/No. Deployments also have **Rollout history / Undo…** (`k8s/rollout.py`, `rollback_deployment` is `@mutating`). StatefulSets/DaemonSets have no history.
 - Scale accepts a number or `*2`, `/2` (rounds up), `+1`, `-1`; clamps 0–10000; each gets a scale monitor.
 - CronJob menu: Run now…, Suspend/Resume… (Yes/No default No, `@mutating`).
@@ -59,6 +59,7 @@
 ### YAML and secrets
 
 - Details and Edit share `dump_manifest` (`ui/manifest.py`): preserve Unicode, key order, multiline values, trailing newlines; ConfigMap strings must survive dump/load/edit unchanged.
+- Apply YAML and the YAML editor refuse a key written twice in one mapping (`apply_model.load_yaml`, `load_all_yaml`), as kubectl does.
 - Secret `raw` masks `data`, `stringData` and the last-applied annotation; encoded values live in `row.secret_data`. Decode is a bounded key picker that works on a copy; Hide re-masks; selecting another resource clears it. Invalid base64 shows an error, non-UTF-8 shows hex. Never log decoded values or put real secrets in fixtures or docs.
 - Details hide `managedFields` unless **View > Show managedFields in details** (display copy only).
 - Menus: **File** (Apply YAML…, Exit), **Edit** (Undo…Select All, Preferences…), **View** (grouped Navigate / Insights / Operations / Settings; `managedFields` at root), **Plugins** (only if a plugin has cluster settings), **Help**. No Settings menu: everything configurable is in Preferences (Qt moves it to the macOS app menu). Edit acts on the focused text box via `edit_menu.EditActions`; shortcuts use `QKeySequence` standard keys and avoid intercepting editor input.
@@ -72,7 +73,7 @@
 
 - Node menus: pods on node, Cordon/Uncordon, Drain, nsenter shell, Delete node, Force delete. Status combines Ready/NotReady/Unknown with SchedulingDisabled; use `NodeRow.is_ready` for counts, not string equality.
 - Delete removes only the Node object (not the cloud VM), with a UID precondition; force uses zero grace and does not remove finalizers.
-- Drain uses explicit-context `kubectl drain` streamed to Logs & activity: 10 min timeout, DaemonSet pods skipped, force/emptyDir opt-in, never silently `--disable-eviction` or bypass PDBs. Avoid duplicate concurrent drains of a node; closing kills the local kubectl only (evictions are not rolled back).
+- Drain uses explicit-context `kubectl drain` streamed to Logs & activity: 10 min timeout, DaemonSet pods skipped, force/emptyDir opt-in, never silently `--disable-eviction` or bypass PDBs. Avoid duplicate concurrent drains of a node; closing kills the local kubectl only (evictions are not rolled back). The drain preview says when PodDisruptionBudgets cannot be read.
 - nsenter follows kubectl-node-shell v1.11.0 defaults (privileged pod pinned with `nodeName`, host namespaces, `nsenter --target 1 ... bash -l`, namespace `default`, image `docker.io/library/alpine`); Linux host with bash only.
 - The node-pods tab (`node-pods:<node>`, server-side `spec.nodeName`, all namespaces, ignores the namespace filter) carries the node bar; the Nodes list reloads after a node action.
 

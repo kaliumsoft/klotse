@@ -590,11 +590,6 @@ class DetailPanel(QWidget):
     def _copy_identity(self):
         self._copy_id_value(self._identity_text, "name")
 
-    @staticmethod
-    def _copy_text(value):
-        if value:
-            QGuiApplication.clipboard().setText(value)
-
     def _copy_id_value(self, value, what):
         """Copy a UID or provider ID and say so beside the identity (#497: copying gave no sign)."""
         if not value:

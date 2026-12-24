@@ -97,6 +97,23 @@ def test_macos_terminal_quoting_and_failure(monkeypatch, app):
         terminal.open_terminal(argv, app)
 
 
+@pytest.mark.parametrize("failure", [subprocess.CalledProcessError(1, "osascript", stderr="Automation denied"),
+                                     subprocess.TimeoutExpired("osascript", 15)])
+def test_macos_terminal_failure_removes_the_private_script(monkeypatch, tmp_path, failure):
+    from klotse.ui import terminal
+    monkeypatch.setattr(terminal.sys, "platform", "darwin")
+    monkeypatch.setattr(terminal.tempfile, "tempdir", str(tmp_path))
+
+    def fail(*args, **kwargs):
+        assert "synthetic-secret" in next(tmp_path.iterdir()).read_text()
+        raise failure
+
+    monkeypatch.setattr(terminal.subprocess, "run", fail)
+    with pytest.raises(RuntimeError, match="Could not open Terminal") as raised:
+        terminal.open_terminal(["kubectl"], "Terminal", {"AWS_SECRET_ACCESS_KEY": "synthetic-secret"})
+    assert "synthetic-secret" not in str(raised.value) and not list(tmp_path.iterdir())
+
+
 def test_linux_terminal_uses_a_unique_script_instead_of_inline_command(monkeypatch, tmp_path):
     from klotse.ui import terminal
     monkeypatch.setattr(terminal.sys, "platform", "linux")

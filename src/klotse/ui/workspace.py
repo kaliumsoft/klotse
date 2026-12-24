@@ -282,6 +282,7 @@ class ClusterWorkspace(QMainWindow):
         self.big = False
         self.huge = False  # a big cluster with at least HUGE_PODS pods (known after its Overview loaded): the Pods list is read in pages
         self._pod_pager = None
+        self._pods_refused = ()  # _PodLoad.refused of the rows shown: non-empty while that list is partial
         self._pod_last_input = 0.0  # monotonic time of the last click, key or wheel in the Pods list (idle loading waits for quiet)
         self.pod_idle_s = POD_IDLE_S
         self._pod_idle_timer = QTimer(self, singleShot=True)
@@ -686,6 +687,7 @@ class ClusterWorkspace(QMainWindow):
     def _pods_loaded(self, result):
         # The serial-validated GUI sink owns both rows and pager; abandoned workers never publish shared state.
         self._pod_pager = result.pager
+        self._pods_refused = result.refused
         self.pod_table.set_rows(result.rows)
         if result.refused:
             named = "; ".join(f"{ns} ({why.splitlines()[0] if why else 'not read'})" for ns, why in result.refused)
@@ -719,13 +721,20 @@ class ClusterWorkspace(QMainWindow):
         self.load_more_pods()
 
     def _update_pod_paging(self):
-        pager = self._pod_pager
-        if pager is None or pager.done:
-            self.pod_table.set_paging("" if pager is None else f"all {pager.loaded:,} pods loaded", False)
-            return
-        total = f" of {pager.total:,}" if pager.total else ""
-        self.pod_table.set_paging(f"showing the first {pager.loaded:,}{total} pods, loading more while you are idle; filter and sort "
-                                  "cover the loaded pods only (View > Search objects… searches them all)", True)
+        """The Pods list's note: the namespaces that could not be read (#525), then how far the pager is."""
+        notes, pager, refused = [], self._pod_pager, self._pods_refused
+        if refused:
+            names = ", ".join(ns for ns, _ in refused[:3]) + (f" and {len(refused) - 3} more" if len(refused) > 3 else "")
+            why = (refused[0][1].splitlines() or ["no reason given"])[0].split(". ")[0][:80]  # the status bar has them all
+            notes.append(f"not read: {names} ({why})")
+        more = pager is not None and not pager.done
+        if more:
+            total = f" of {pager.total:,}" if pager.total else ""
+            notes.append(f"showing the first {pager.loaded:,}{total} pods, loading more while you are idle; filter and sort "
+                         "cover the loaded pods only (View > Search objects… searches them all)")
+        elif pager is not None:
+            notes.append(f"all {pager.loaded:,} pods loaded")
+        self.pod_table.set_paging(" · ".join(notes), more)
 
     def load_more_pods(self):
         """Load more: the next page of pods, added to the list (a worker; a newer load of the list makes the answer stale)."""
@@ -1412,6 +1421,7 @@ class ClusterWorkspace(QMainWindow):
                 self._custom_kinds[kind] = (group, version, plural, namespaced)
                 table.deletable = True
                 table.edit_requested.connect(self.edit_resource)
+                table.bulk_requested.connect(self.bulk_action)
                 table.action_requested.connect(lambda action, row, k=kind: self.delete_resource(k, row) if action == "delete" else None)
                 table.enable_new()
                 table.new_requested.connect(lambda *_a, k=kind: self.create_resource(k))
@@ -1527,7 +1537,9 @@ class ClusterWorkspace(QMainWindow):
             # Until this first page is accepted, no pager from the old scope may be used (even if this request fails).
             self._pod_pager = None
             self._pod_idle_timer.stop()
-            self.pod_table.set_paging("", False)
+            if previous != namespace:  # a reload of the same scope keeps the note: its rows stay up, also if it fails
+                self._pods_refused = ()
+            self._update_pod_paging()
         self._loading.add(key)
         title = self.views[key][1]
         table = widget if isinstance(widget, (ResourceTable, OverviewView)) else None  # both show loading and errors
@@ -3641,7 +3653,7 @@ class ClusterWorkspace(QMainWindow):
             self._bulk(f"Restarting {counted(n, kind)}", rows, lambda r: self.service.restart(kind, r.name, r.namespace))
         elif action == "delete" and kind == "CustomResourceDefinition":
             self._on_error("Delete CustomResourceDefinitions one at a time: each one counts and lists its objects first.")
-        elif action == "delete" and kind in DELETABLE_KINDS:
+        elif action == "delete" and (kind in DELETABLE_KINDS or kind in self._custom_kinds):
             missing = [r.name for r in rows if not (r.raw.get("metadata") or {}).get("uid")]
             if missing:
                 self._on_error(f"{kind} UID is missing for: " + ", ".join(missing) + ". Refresh the list first.")
@@ -3653,8 +3665,14 @@ class ClusterWorkspace(QMainWindow):
             if confirm.verb_question(self, f"Delete {plural_label(kind)}", f"Cluster: {self.cluster_label()}\nDelete {counted(n, kind)}?\n\n{names}{care}",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No, verb="Delete") != QMessageBox.Yes:
                 return
-            self._bulk(f"Deleting {counted(n, kind)}", rows, lambda r: self.service.delete_resource(
-                kind, r.name, r.namespace, r.raw["metadata"]["uid"]))
+            custom = self._custom_kinds.get(kind)
+            if custom is None:
+                delete = lambda r: self.service.delete_resource(kind, r.name, r.namespace, r.raw["metadata"]["uid"])
+            else:
+                group, version, plural, namespaced = custom
+                delete = lambda r: self.service.delete_custom(group, version, plural, namespaced, r.namespace, r.name,
+                                                              r.raw["metadata"]["uid"])
+            self._bulk(f"Deleting {counted(n, kind)}", rows, delete)
         elif action in ("terminate", "force-terminate"):
             force = action == "force-terminate"
             note = "\nForce uses zero grace period; finalizers still apply." if force else "\nController-managed pods will be recreated."
@@ -3812,14 +3830,15 @@ class ClusterWorkspace(QMainWindow):
         loader = getattr(self.service, "drain_preview_data", None)
 
         def preview():
-            pods, budgets = [], {}
+            pods, budgets, unread = [], {}, False
             for node in nodes:
                 node_pods, node_budgets = loader(node)
                 pods.extend(node_pods)
-                for budget in node_budgets:
+                unread = unread or node_budgets is None
+                for budget in node_budgets or ():
                     meta = budget.get("metadata") or {}
                     budgets[(meta.get("namespace", ""), meta.get("name", ""))] = budget
-            return pods, list(budgets.values())
+            return pods, None if unread else list(budgets.values())
 
         dialog = DrainDialog(self.context, nodes, self, kubeconfig=self.kubeconfig,
                              preview_loader=(lambda ok, bad: self._run(preview, ok, on_error=bad)) if loader else None)
@@ -4153,24 +4172,6 @@ class ClusterWorkspace(QMainWindow):
         if key in self.loaders and self.loaders[key][1]:
             self.load_view(key)
         self._sync_watch()  # the watch follows the namespace
-
-    def set_chosen_namespaces(self, names):
-        """Pods of several namespaces at once (#525). Fewer than two names means the single selector again. The selector is
-        set to the first name, so the other lists read it."""
-        names = tuple(names)
-        self._chosen_namespaces = names if len(names) > 1 else ()
-        if names:
-            self._setting_chosen = True
-            try:
-                index = self.ns_combo.findText(names[0])
-                if index >= 0:
-                    self.ns_combo.setCurrentIndex(index)
-            finally:
-                self._setting_chosen = False
-        self._sync_checks()
-        self._refresh_text()
-        if self._ready and not self._closed:
-            self.load_view("pods")
 
     def _forget_several(self):
         """The user picked one namespace in the selector: the several-namespace choice ends."""

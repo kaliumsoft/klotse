@@ -6,7 +6,8 @@ import json
 import subprocess
 import sys
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, InvalidStateError
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from itertools import count
 from pathlib import Path
 from threading import Lock, Semaphore, Thread
@@ -17,6 +18,14 @@ from kubernetes.client.exceptions import ApiException
 
 PER_CLUSTER = 2  # requests one cluster may have in the Go child at once
 TOTAL = 8  # requests all clusters together may have there; backend/main.go maxConcurrent must match
+MAX_REQUEST = 8 << 20  # bytes in one request line; backend/main.go maxRequest must match
+
+
+def _api_error(response, reason):
+    error = ApiException(status=response["status"], reason=reason)
+    if message := response.get("message"):  # assigned: older clients take no body argument
+        error.body = json.dumps({"message": message}, ensure_ascii=False)
+    return error
 
 
 def bundled_executable():
@@ -57,8 +66,8 @@ class GoLogStream:
             response = json.loads(line)
             if response.get("version") != 1 or response.get("id") != 0:
                 raise RuntimeError("The Go Pod log stream returned an invalid response")
-            if status := response.get("status"):
-                raise ApiException(status=status, reason=response.get("error", "Pod log request failed"))
+            if response.get("status"):
+                raise _api_error(response, response.get("error", "Pod log request failed"))
             if error := response.get("error"):
                 raise RuntimeError(error)
         except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
@@ -135,10 +144,24 @@ class OverviewBackend:
         except (OSError, ValueError, KeyError, AttributeError):
             pass
         finally:
-            self.close()
+            # One lock section: no request can be registered for this process after its waiters were failed.
+            with self._lock:
+                with contextlib.suppress(OSError):
+                    process.kill()
+                if self._process is process:
+                    self._process = None
+                    self._fail_pending()
             process.wait()
             process.stdout.close()
-            process.stdin.close()
+            with contextlib.suppress(OSError):  # unsent bytes for a dead process
+                process.stdin.close()
+
+    def _fail_pending(self):
+        """Fail every waiting request; the caller holds self._lock."""
+        for pending in self._pending.values():
+            with contextlib.suppress(InvalidStateError):
+                pending.set_exception(RuntimeError("The Go overview process stopped"))
+        self._pending.clear()
 
     def summary(self, kubeconfig, context, namespace, page_size, exec_env):
         return self._request(kubeconfig, context, namespace, page_size, exec_env, resource="")["summary"]
@@ -344,7 +367,7 @@ class OverviewBackend:
                 "warningsOnly": warnings_only,
                 **fields,
             }).encode() + b"\n"
-            if len(request) >= 1 << 20:
+            if len(request) >= MAX_REQUEST:
                 raise ValueError("The Go overview request exceeds its size limit")
             self._pending[request_id] = pending
         try:
@@ -357,12 +380,12 @@ class OverviewBackend:
             raise RuntimeError("Could not send request to the Go overview process") from None
         try:
             response = pending.result(timeout=125)
-        except TimeoutError:
+        except FutureTimeoutError:
             with self._lock:
                 self._pending.pop(request_id, None)
             raise RuntimeError("The Go overview request timed out") from None
-        if status := response.get("status"):
-            raise ApiException(status=status, reason=response["error"])
+        if response.get("status"):
+            raise _api_error(response, response["error"])
         if error := response.get("error"):
             raise RuntimeError(error)
         return response
@@ -371,10 +394,6 @@ class OverviewBackend:
         with self._lock:
             self._closed = True
             if self._process is not None:
-                try:
+                with contextlib.suppress(OSError):
                     self._process.kill()
-                except OSError:
-                    pass
-            for pending in self._pending.values():
-                pending.set_exception(RuntimeError("The Go overview process stopped"))
-            self._pending.clear()
+            self._fail_pending()

@@ -400,7 +400,7 @@ class ResourceTable(QWidget):
         self._last_error = str(message)
         first = (str(message).splitlines() or [""])[0]
         if self._has_loaded:
-            self.status.setText(f"Refresh failed · showing data from {self._loaded_at}: {first}")
+            self.show_status()
             self.retry_button.show()
             self.error_details_button.show()
         else:
@@ -754,6 +754,8 @@ class ResourceTable(QWidget):
             text = f"Refresh failed · showing data from {self._loaded_at}: {first}"
             if row_count.startswith("Shown:"):
                 text += f" · {row_count}"
+            if self.paging_note:  # the rows still on screen may be a partial list
+                text += f" · {self.paging_note}"
             self.status.setText(text)
             return
         text = row_count

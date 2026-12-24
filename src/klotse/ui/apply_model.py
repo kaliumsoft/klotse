@@ -11,13 +11,42 @@ class ApplyProblem(ValueError):
     """The text cannot be applied; the message says why and where."""
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a key written twice in one mapping, as kubectl does (plain PyYAML keeps the last)."""
+
+    def flatten_mapping(self, node):
+        # checked before the first merge: `<<` adds keys that an explicit one may validly override
+        checked = self.__dict__.setdefault("_checked", set())
+        if node not in checked:
+            checked.add(node)
+            seen = set()
+            for key, _value in node.value:
+                if not isinstance(key, yaml.ScalarNode) or key.tag == "tag:yaml.org,2002:merge":
+                    continue
+                if (key.tag, key.value) in seen:
+                    raise yaml.constructor.ConstructorError(
+                        None, None, f"the key {key.value!r} is repeated", key.start_mark)
+                seen.add((key.tag, key.value))
+        super().flatten_mapping(node)
+
+
+def load_yaml(text):
+    """yaml.safe_load that refuses repeated keys."""
+    return yaml.load(text, Loader=_UniqueKeyLoader)  # nosec B506 - a SafeLoader subclass
+
+
+def load_all_yaml(text):
+    """yaml.safe_load_all that refuses repeated keys."""
+    return yaml.load_all(text, Loader=_UniqueKeyLoader)
+
+
 def parse_documents(text):
     """[dict, ...] from a (multi-document) YAML text. Empty documents (a lone `---`) are skipped. Raises ApplyProblem for
     text that is too big or not YAML, and for any document that is not a Kubernetes object."""
     if len(text) > MAX_TEXT:
         raise ApplyProblem(f"The text is too long ({len(text):,} characters; the limit is {MAX_TEXT:,}).")
     try:
-        loaded = [d for d in yaml.safe_load_all(text) if d is not None]
+        loaded = [d for d in load_all_yaml(text) if d is not None]
     except yaml.YAMLError as e:
         mark = getattr(e, "problem_mark", None)
         where = f" (line {mark.line + 1})" if mark is not None else ""

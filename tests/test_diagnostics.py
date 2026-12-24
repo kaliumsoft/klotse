@@ -188,6 +188,55 @@ def test_dialog_cancel_removes_the_unfinished_file(qtbot, tmp_path):
     dialog.job.wait(3000)
 
 
+@pytest.mark.parametrize("how", ["cancel", "close", "fail"])
+def test_an_unfinished_export_keeps_the_old_bundle(qtbot, tmp_path, monkeypatch, how):
+    release = threading.Event()
+
+    class Slow(Service):
+        def read_pod_log(self, *a, **kw):
+            release.wait()
+            return "x\n"
+
+    def broken(*args):
+        raise OSError("synthetic disk failure")
+
+    if how == "fail":
+        monkeypatch.setattr(dg, "readme", broken)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.Yes)
+    target = tmp_path / "bundle.zip"
+    target.write_bytes(b"last week")
+    dialog = DiagnosticsDialog(Slow(), "prod", "shop")
+    qtbot.addWidget(dialog)
+    dialog.path.setText(str(target))
+    job = dialog.start()
+    qtbot.waitUntil(lambda: "Reading logs" in dialog.status.text(), timeout=60000)
+    if how == "cancel":
+        dialog.cancel()
+    elif how == "close":
+        dialog.close()
+    release.set()
+    assert job.wait(60000)
+    qtbot.waitUntil(lambda: dialog.start_button.isEnabled(), timeout=60000)
+    assert target.read_bytes() == b"last week" and list(tmp_path.iterdir()) == [target]
+
+
+def test_a_cancel_during_the_last_read_keeps_the_old_bundle_and_success_replaces_it(tmp_path):
+    target = tmp_path / "out.zip"
+    target.write_bytes(b"old")
+    cancel = threading.Event()
+
+    class Last(Service):
+        def list_nodes(self):
+            cancel.set()
+            return []
+
+    with pytest.raises(dg.Cancelled):
+        dg.collect(Last(), "c", "shop", str(target), options(logs=False), cancel=cancel)
+    assert target.read_bytes() == b"old" and list(tmp_path.iterdir()) == [target]
+    dg.collect(Service(), "c", "shop", str(target), options(logs=False))
+    assert zipfile.is_zipfile(target) and list(tmp_path.iterdir()) == [target]
+
+
 def test_dialog_asks_before_replacing_and_needs_a_path(qtbot, tmp_path, monkeypatch):
     dialog = DiagnosticsDialog(Service(), "prod", "shop")
     qtbot.addWidget(dialog)

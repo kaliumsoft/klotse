@@ -5,10 +5,13 @@ names but not their values, and the values of environment variables are replaced
 them. What cannot be cleaned is said in the README of the bundle: pod logs are written as they are, and command lines and
 arguments are not rewritten, so the user must look before sharing."""
 import copy
+import os
 import re
 import threading
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 import yaml
 
@@ -115,10 +118,23 @@ class Cancelled(Exception):
     pass
 
 
+@contextmanager
+def _replacing(path):
+    """A `<path>.part` name to write to. It replaces `path` only when the block succeeds, so an older file survives a failure."""
+    part = Path(f"{path}.part")
+    part.unlink(missing_ok=True)  # a leftover, or a symlink that must not be written through
+    try:
+        yield part
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def collect(service, context, namespace, path, options, version="", progress=lambda text: None, cancel=None):
     """Write the bundle for `namespace` to the zip file `path`. `options`: logs (bool), tail (lines per container), keep_env (bool).
-    Returns {"counts": {...}, "notes": [what could not be read]}. Raises Cancelled when `cancel` (a threading.Event) is set, after
-    removing nothing: the caller deletes the unfinished file. A kind the user may not list is skipped and noted, never fatal."""
+    Returns {"counts": {...}, "notes": [what could not be read]}. Raises Cancelled when `cancel` (a threading.Event) is set. The zip
+    is written to `<path>.part` and moved onto `path` when complete; on failure or cancel only the `.part` file is removed. A kind
+    the user may not list is skipped and noted, never fatal."""
     cancel = cancel or threading.Event()
     notes, counts = [], {}
 
@@ -135,7 +151,7 @@ def collect(service, context, namespace, path, options, version="", progress=lam
             notes.append(f"{label}: {type(error).__name__}: {str(error).splitlines()[0][:150] if str(error) else ''}")
             return []
 
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
+    with _replacing(path) as part, zipfile.ZipFile(part, "x", zipfile.ZIP_DEFLATED) as bundle:
         pods = []
         for name, key in KINDS:
             if key == "pods":
@@ -185,4 +201,5 @@ def collect(service, context, namespace, path, options, version="", progress=lam
             if len(pods) > MAX_PODS:
                 notes.append(f"logs: only the first {MAX_PODS} of {len(pods)} pods were read")
         bundle.writestr("README.txt", readme(context, namespace, version, options, notes, counts))
+        check()  # a cancel during the last read must not replace the old file
     return {"counts": counts, "notes": notes}

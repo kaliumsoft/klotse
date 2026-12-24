@@ -1,7 +1,10 @@
 """Embedded terminal: shell and attach sessions as tabs inside Klotse (xterm.js in a Qt web view, a pseudo-terminal behind it). Most
 tests use a fake session; others run a real short program through the platform's pty and read the xterm.js screen. The web tests
 are skipped when QtWebEngine is not installed."""
+import os
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +12,7 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QMessageBox
 
 from klotse.ui import embedded_terminal as et
+from klotse.ui import pty_session
 from klotse.ui.pty_session import PtySession
 from klotse.ui.terminal_settings import TerminalPanel, TerminalSettings
 from klotse.ui.workspace import ClusterWorkspace
@@ -131,6 +135,81 @@ def test_input_reaches_the_program_and_stop_ends_it():
     s.resize(100, 30)
     s.stop()
     assert ended.wait(15)
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty behaviour")
+
+
+def started(argv):
+    """A running session, its output, its end event and the threads `start` made."""
+    out, ended = [], threading.Event()
+    s = PtySession(argv, 80, 24)
+    s.on_output = out.append
+    s.on_exit = ended.set
+    before = set(threading.enumerate())
+    s.start()
+    threads = [t for t in threading.enumerate() if t not in before]
+    return s, out, ended, threads
+
+
+@posix_only
+def test_a_large_paste_into_a_program_that_does_not_read_does_not_block_the_caller():
+    s, _out, ended, threads = started([sys.executable, "-c", "import time; time.sleep(120)"])
+    assert sorted(t.name for t in threads) == ["Klotse terminal reader", "Klotse terminal writer"]
+    try:
+        began = time.monotonic()
+        s.write((b"x" * 99 + b"\n") * 4000)
+        assert time.monotonic() - began < 5
+        time.sleep(1)  # let the writer fill the pty and block
+    finally:
+        s.stop()
+    assert ended.wait(30)
+    for thread in threads:
+        thread.join(30)
+        assert not thread.is_alive(), thread.name
+    s.write("late")  # after the end: nothing happens
+
+
+class FlakyOs:
+    """`os` for pty_session: every other write of the writer thread finds no room, although `select` reported some."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def write(self, fd, data):
+        if threading.current_thread().name == "Klotse terminal writer":
+            self.calls += 1
+            if self.calls % 2:
+                raise BlockingIOError("no room")
+        return os.write(fd, data)
+
+
+@posix_only
+@pytest.mark.parametrize("flaky", [False, True])
+def test_large_input_reaches_the_program_complete_and_in_order(monkeypatch, flaky):
+    fake = FlakyOs()
+    if flaky:
+        monkeypatch.setattr(pty_session, "os", fake)
+    s, out, ended, threads = started(["sh", "-c", "stty -echo; echo READY; exec cat"])
+    lines = [f"line {n:05d} " + "y" * 60 for n in range(3000)]
+    try:
+        deadline = time.monotonic() + 30
+        while b"READY" not in b"".join(out) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        for start in range(0, len(lines), 1000):
+            s.write("".join(line + "\n" for line in lines[start:start + 1000]))
+        s.write("\x04")  # end of input: cat ends
+        assert ended.wait(60)
+    finally:
+        s.stop()
+    assert b"".join(out).decode().replace("\r", "").split("READY\n", 1)[1].splitlines() == lines
+    assert (fake.calls > 1) == flaky
+    for thread in threads:
+        thread.join(30)
+        assert not thread.is_alive(), thread.name
 
 
 def test_a_command_that_does_not_exist_is_reported_not_raised_into_the_gui(tmp_path):

@@ -87,6 +87,8 @@ class DrainDialog(QDialog):
                                   self.force.isChecked())
         marks = {drain_plan.EVICT: "evict", drain_plan.DELETE: "remove", drain_plan.SKIP: "skip", drain_plan.STOP: "REFUSED"}
         lines = [drain_plan.summary(entries), ""]
+        if budgets is None:
+            lines.insert(1, "PodDisruptionBudgets could not be read, so this preview cannot tell whether one would hold up the drain.")
         for e in sorted(entries, key=lambda e: (e["action"], e["namespace"], e["name"])):
             line = f"{marks[e['action']]:8} {e['namespace']}/{e['name']}: {e['reason']}"
             if e["pdb"]:

@@ -131,12 +131,6 @@ class DiagnosticsDialog(QDialog):
         self.start_button.setEnabled(not busy)
         self.cancel_button.setEnabled(busy)
 
-    def _remove_partial(self):
-        try:
-            os.remove(self.path.text().strip())
-        except OSError:
-            pass
-
     def _done(self, result):
         self._busy(False)
         counts = ", ".join(f"{k} {v}" for k, v in result["counts"].items())
@@ -147,17 +141,15 @@ class DiagnosticsDialog(QDialog):
 
     def _failed(self, message):
         self._busy(False)
-        self._remove_partial()
         self.status.setText(f"Export failed: {message}")
 
     def _cancelled(self):
         self._busy(False)
-        self._remove_partial()
         self.status.setText("Cancelled; the unfinished file was removed.")
 
     def _stop_without_waiting(self):
         """Closing cancels a running export but does not wait for it (#499: closing used to block the window for up to 5 s). The job
-        is kept referenced until its thread ends, and its Cancelled signal still removes the unfinished file."""
+        is kept referenced until its thread ends; diagnostics.collect removes its own unfinished file."""
         job = self.job
         if job is not None and job.isRunning():
             job.cancel.set()
