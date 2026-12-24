@@ -50,6 +50,9 @@ class Helper:
     def slot(self, _context):
         yield 0.0
 
+    def set_proxy(self, _kubeconfig, _context, value):
+        self.proxy = value
+
     def __getattr__(self, name):
         def call(*args, **_kwargs):
             if name == "resource":
@@ -397,20 +400,55 @@ def test_the_overview_pods_fallback(monkeypatch, fallbacks):
     assert [e["label"] for e in fallbacks()] == ["go:overview.pods"] * 2
 
 
-@pytest.mark.parametrize("is_strict", [False, True])
-def test_connect_with_an_app_proxy_records_the_gap_and_never_raises_for_it(monkeypatch, fallbacks, is_strict):
-    if is_strict:
-        strict(monkeypatch)
+@pytest.mark.parametrize("app_proxy, kubeconfig_proxy, bypass, expected", [
+    (None, "", [], ""),
+    ("http://app.example:3128", "http://own.example:8080", [], ""),
+    ("http://app.example:3128", "", ["cluster.example"], "direct"),
+    ("socks5://app.example:1080", "", ["10.0.0.0/8"], "socks5://app.example:1080"),
+], ids=["none", "kubeconfig", "bypassed", "app"])
+def test_the_proxy_the_go_helper_gets(tmp_path, monkeypatch, fallbacks, app_proxy, kubeconfig_proxy, bypass, expected):
+    strict(monkeypatch)
     for name in ("CoreV1Api", "AuthorizationV1Api"):
         monkeypatch.setattr(k8s_client.client, name, MagicMock())
-    helper = Helper()
-    svc = KubeService(overview_backend=helper)
-    svc.proxy = "http://proxy.example:3128"
+    cluster = {"server": "https://cluster.example:6443", **({"proxy-url": kubeconfig_proxy} if kubeconfig_proxy else {})}
+    path = tmp_path / "kubeconfig"
+    path.write_text(json.dumps({"contexts": [{"name": "fake", "context": {"cluster": "c"}}],
+                                "clusters": [{"name": "c", "cluster": cluster}]}))
+
+    class Connecting(Helper):
+        def discovery(self, *_args, **_kwargs):
+            assert self.proxy == expected  # set before the first request
+            return {}
+
+    helper = Connecting(answer={})
+    svc = KubeService(str(path), overview_backend=helper)
+    svc.proxy, svc.no_proxy = app_proxy, bypass
     monkeypatch.setattr(svc, "_load_kube_config", lambda *_args: None)
     monkeypatch.setattr(svc, "apply_proxy", lambda *_args: None)
     svc._connect("fake")
-    assert helper.calls == []
-    assert [(e["label"], e["cluster"], "error" in e) for e in fallbacks()] == [("app-proxy", "fake", False)]
+    assert helper.proxy == expected and helper.calls == ["authorization_review"] and fallbacks() == []
+    assert svc._go_backend() is helper  # an app proxy does not turn Go off
+
+
+def test_the_helper_sends_each_clusters_proxy(monkeypatch):
+    helper, sent = OverviewBackend("helper"), []
+
+    class Process:
+        stdin = io.BytesIO()
+
+    def answer():
+        line = Process.stdin.getvalue().splitlines()[-1]
+        sent.append(json.loads(line)["proxy"])
+        helper._pending.pop(json.loads(line)["id"]).set_result({"version": 1})
+
+    monkeypatch.setattr(Process.stdin, "flush", answer)
+    helper._process = Process()
+    helper.set_proxy(None, "a", "direct")
+    for context in ("a", "b"):
+        helper._request(None, context, None, 1, {}, resource="server-version")
+    helper.set_proxy(None, "a", "")
+    helper._request(None, "a", None, 1, {}, resource="server-version")
+    assert sent == ["direct", "", ""]
 
 
 @pytest.mark.parametrize("is_strict", [False, True])
@@ -430,9 +468,9 @@ def test_connect_fallbacks(monkeypatch, fallbacks, is_strict):
         assert [e["label"] for e in fallbacks()] == ["go:api-discovery"]
     else:
         svc._connect("fake")
-        assert helper.calls == ["discovery", "authorization_review"]
+        assert helper.calls == ["discovery"]  # a helper that just failed is not asked for the review too
         assert core.return_value.get_api_resources.call_count == 1 and len(authorization.return_value.mock_calls) == 1
-        assert [(e["label"], e["cluster"]) for e in fallbacks()] == [("go:api-discovery", "fake"), ("go:credentials-review", "fake")]
+        assert [(e["label"], e["cluster"]) for e in fallbacks()] == [("go:api-discovery", "fake")]
 
 
 def test_a_credentials_review_failure_in_strict_mode(monkeypatch, fallbacks):
@@ -442,7 +480,7 @@ def test_a_credentials_review_failure_in_strict_mode(monkeypatch, fallbacks):
     monkeypatch.setattr(k8s_client.client, "AuthorizationV1Api", authorization)
 
     class Review(Helper):
-        def discovery(self, *_args):
+        def discovery(self, *_args, **_kwargs):
             return {}
 
     svc = KubeService(overview_backend=Review(error=RuntimeError("lost")))
@@ -451,6 +489,13 @@ def test_a_credentials_review_failure_in_strict_mode(monkeypatch, fallbacks):
         svc._connect("fake")
     assert authorization.mock_calls == [] and not svc.is_connected()
     assert [e["label"] for e in fallbacks()] == ["go:credentials-review"]
+
+
+def test_a_401_from_go_discovery_in_strict_mode_shows_the_sign_in_advice(monkeypatch, fallbacks):
+    strict(monkeypatch)
+    svc = KubeService(overview_backend=Helper(error=ApiException(status=401)))
+    with pytest.raises(ConnectionError, match="did not accept the credentials"):
+        svc._connect("fake")
 
 
 def test_a_helper_answer_without_the_written_object_is_a_failure(monkeypatch, fallbacks):

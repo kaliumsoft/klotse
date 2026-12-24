@@ -334,7 +334,7 @@ class KubeService:
         """The Go helper if this request may use it, else None. Never during a dry run (`_dry.on`): its requests carry no dryRun
         parameter, so they would really write."""
         backend = getattr(self, "overview_backend", None)
-        if backend is None or not backend.executable or getattr(self, "proxy", None) or getattr(_dry, "on", False):
+        if backend is None or not backend.executable or getattr(_dry, "on", False):
             return None
         return backend
 
@@ -519,6 +519,16 @@ class KubeService:
         cfg.proxy = self.proxy
         cfg.no_proxy = ",".join(self.no_proxy or []) or None
 
+    def _go_proxy(self, context):
+        """`apply_proxy`'s decision for the Go helper: "" (no app proxy, or the kubeconfig names its own), "direct" (the server is
+        in the bypass list) or the app proxy's address."""
+        if not self.proxy:
+            return ""
+        info = connect_help.auth_info(self.kubeconfig, context)
+        if info.get("proxy"):
+            return ""
+        return "direct" if should_bypass_proxies(info["server"], ",".join(self.no_proxy or [])) else self.proxy
+
     def _load_kube_config(self, context, cfg, variables):
         """Load `context` from the kubeconfig into `cfg`. The kubernetes client starts an exec helper with a copy of this
         process's environment, so the variables are added to the helper's `env` entries of this context's user instead: they
@@ -540,35 +550,6 @@ class KubeService:
         config.load_kube_config_from_dict(merged, context=context, client_configuration=cfg, persist_config=False)
 
     def _connect(self, context, variables=None):
-        cfg = client.Configuration()
-        with connect_help.helper_failures() as failures:
-            self._load_kube_config(context, cfg, variables or {})
-        if failures:  # the client only logged it and carried on without credentials: report the helper, not the later error
-            raise failures[0]
-        self.apply_proxy(cfg, context)
-        cfg.retries = 1  # the default (3 retries with backoff) makes a dead cluster take ~9s to report
-        api = client.ApiClient(cfg)
-        # Pod manifests (especially managedFields) can make list responses huge.
-        # urllib3 decodes gzip automatically, but does not request it by default.
-        api.set_default_header("Accept-Encoding", "gzip")
-        core = client.CoreV1Api(api)
-        go_discovered = False
-        if self.proxy and getattr(self.overview_backend, "executable", None):
-            self._go_failed("app-proxy", cluster=context)  # a known gap, not a failure: never raises, in strict mode neither
-        backend = self._go_backend()
-        if backend is not None:
-            try:
-                with backend.slot(context) as wait, timings.timed("connect", "go:api-discovery", cluster=context, wait=wait):
-                    backend.discovery(self.kubeconfig, context, variables or {}, "", "v1")
-                go_discovered = True
-            except (ApiException, *_GO_FAILURES) as error:
-                if self._go_failed("go:api-discovery", error, context):
-                    raise
-        if not go_discovered:
-            try:
-                core.get_api_resources(_request_timeout=10)  # fail fast on bad creds/unreachable
-            except MaxRetryError as e:
-                raise ConnectionError(f"Cannot reach the API server at {cfg.host}") from e
         def unauthenticated(error):
             helper = connect_help.auth_info(self.kubeconfig, context).get("exec") or ""
             how = (f"Sign in to the cluster again with its sign-in helper (`{helper}`), then connect"
@@ -579,8 +560,22 @@ class KubeService:
         # Discovery can answer without a token on some clusters, so a rejected token would only show on the first list.
         # An access review needs a valid token and no extra rights (every signed-in user may create one), so a 401 here
         # fails the connection and the user sees the sign-in advice. Other answers are not treated as failures.
-        checked_by_go = False
+        go_discovered = checked_by_go = False
+        if self.overview_backend is not None:  # also clears the value of an earlier connection
+            self.overview_backend.set_proxy(self.kubeconfig, context, self._go_proxy(context))
+        # Go goes before Python reads the kubeconfig, so a sign-in that fails for Go is not hidden behind Python's own failure.
+        backend = self._go_backend()
         if backend is not None:
+            try:
+                with backend.slot(context) as wait, timings.timed("connect", "go:api-discovery", cluster=context, wait=wait):
+                    backend.discovery(self.kubeconfig, context, variables or {}, "", "v1", timeout_seconds=10)
+                go_discovered = True
+            except (ApiException, *_GO_FAILURES) as error:
+                if self._go_failed("go:api-discovery", error, context):
+                    if getattr(error, "status", None) == 401:
+                        unauthenticated(error)
+                    raise
+        if go_discovered:  # not after a failure: a dead server or a failing sign-in helper would be tried twice
             try:
                 with backend.slot(context) as wait, timings.timed("connect", "go:credentials-review", cluster=context, wait=wait):
                     backend.authorization_review(self.kubeconfig, context, "", variables or {}, "check",
@@ -594,6 +589,23 @@ class KubeService:
             except _GO_FAILURES as error:
                 if self._go_failed("go:credentials-review", error, context):
                     raise
+        cfg = client.Configuration()
+        with connect_help.helper_failures() as failures:
+            self._load_kube_config(context, cfg, variables or {})
+        if failures:  # the client only logged it and carried on without credentials: report the helper, not the later error
+            raise failures[0]
+        self.apply_proxy(cfg, context)
+        cfg.retries = 1  # the default (3 retries with backoff) makes a dead cluster take ~9s to report
+        api = client.ApiClient(cfg)
+        # Pod manifests (especially managedFields) can make list responses huge.
+        # urllib3 decodes gzip automatically, but does not request it by default.
+        api.set_default_header("Accept-Encoding", "gzip")
+        core = client.CoreV1Api(api)
+        if not go_discovered:
+            try:
+                core.get_api_resources(_request_timeout=10)  # fail fast on bad creds/unreachable
+            except MaxRetryError as e:
+                raise ConnectionError(f"Cannot reach the API server at {cfg.host}") from e
         if not checked_by_go:
             try:
                 client.AuthorizationV1Api(api).create_self_subject_access_review(
@@ -2640,7 +2652,7 @@ class KubeService:
 
     def _cluster_overview_pods(self, namespace=None):
         backend = self.overview_backend
-        if backend is None or not backend.executable or self.proxy:
+        if backend is None or not backend.executable:
             if backend is None:
                 return self._overview_pods(namespace, include_namespace_counts=True)
             with backend.slot(self._overview_context):

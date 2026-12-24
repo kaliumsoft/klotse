@@ -132,6 +132,8 @@ Also not implemented and **no issue filed yet**; effort and value are estimates.
 Core Kubernetes reads have moved to Go. Plugin/cloud reads remain behind the Python plugin contract and provider CLIs; moving them requires a coherent plugin/provider integration change. The write migration now covers named Namespace and built-in/custom-resource creation, manual CronJob Job creation, Deployment/StatefulSet/DaemonSet restart, Secret merge patches, resourceVersion-guarded built-in/custom-resource replacement, idempotent node cordon/uncordon, Deployment/ReplicaSet/StatefulSet scaling, CronJob suspend/resume, and UID-guarded node/Pod/custom-resource/built-in resource deletion. Creates and restarts use Go once without retrying an ambiguous response; generated-name creates remain on Python. Pod deletion uses Go only when the caller supplies the UID, so a retry cannot delete a same-name replacement. Other writes remain Python. Prometheus has offline coverage only; macOS and live-server behavior remain unverified.
 
 Fallbacks from Go to Python are recorded in the timing log, and `KLOTSE_GO_STRICT=1` turns them into errors (offline tests only).
+
+The Go helper connects with the app proxy, with `auth-provider: oidc` kubeconfigs and with the sign-in helper's own error text (offline tests only).
 | 52 | Plugin metric sources in Usage history (plugin API 13: `MetricSource`, `metrics()`; **core extension point done**, offline tests only; no bundled plugin uses it yet) | Large | #432 |
 | 53 | AWS CloudWatch metrics for EC2 nodes, attached EBS volumes and ENIs, on the item 52 extension point | Large | #800 |
 
