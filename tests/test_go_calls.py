@@ -1,6 +1,8 @@
 """How KubeService asks the Go helper: what may be sent a second time through Python, and how the helper's answers become rows."""
 
 import contextlib
+import io
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,7 +11,10 @@ from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 
 from klotse.k8s import client as k8s_client
+from klotse.k8s import prometheus
 from klotse.k8s.client import KubeService
+from klotse.k8s.overview_backend import GoLogStream, OverviewBackend
+from klotse.k8s.timing import timings
 
 CREATED = "2026-01-02T03:04:05Z"
 
@@ -186,3 +191,283 @@ def test_delete_custom_answers_a_status_or_the_object_that_finalizers_still_hold
         result = svc.delete_custom(*delete)
         assert len(helper.calls) == 1 and python_calls(svc) == []
         assert result is None if answer is None else result == held if answer is held else result.status == "Success"
+
+
+# ---- fallbacks to Python: recorded in the timing log, and refused in strict mode -----------------------------------------
+
+SECRET_TEXT = "secrets \"prod-db-password\" is forbidden"
+
+
+@pytest.fixture(autouse=True)
+def not_strict(monkeypatch):
+    monkeypatch.delenv("KLOTSE_GO_STRICT", raising=False)
+
+
+@pytest.fixture
+def fallbacks(tmp_path, monkeypatch):
+    """Switch the timing log on; calling the fixture's value gives the go-fallback entries, without their time stamps."""
+    path = tmp_path / "timings.log"
+    monkeypatch.setattr(timings, "enabled", True)
+    monkeypatch.setattr(timings, "path", str(path))
+
+    def entries():
+        if not path.exists():
+            return []
+        text = path.read_text()
+        assert "prod-db-password" not in text
+        found = [json.loads(line) for line in text.splitlines()]
+        return [{k: v for k, v in e.items() if k not in ("time", "kind", "seconds")} for e in found if e["kind"] == "go-fallback"]
+
+    return entries
+
+
+def strict(monkeypatch):
+    monkeypatch.setenv("KLOTSE_GO_STRICT", "1")
+
+
+def test_a_fallback_read_is_recorded_without_the_error_text(fallbacks):
+    svc = service(Helper(error=ApiException(status=403, reason=SECRET_TEXT)))
+    svc._core.read_namespaced_pod_log.return_value = "python"
+    assert svc.read_pod_log("demo", "p", "c") == "python"
+    assert fallbacks() == [{"label": "go:pod-log", "cluster": "fake", "error": "ApiException", "status": 403}]
+
+
+@pytest.mark.parametrize("value", [None, "", "0"])
+def test_strict_mode_is_off_unless_the_variable_asks_for_it(monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv("KLOTSE_GO_STRICT", value)
+    svc = service(Helper(error=RuntimeError("lost")))
+    svc.scale("Deployment", "web", "demo", 3)
+    assert len(python_calls(svc)) == 1
+
+
+def test_a_read_in_strict_mode_reaches_the_caller(monkeypatch, fallbacks):
+    strict(monkeypatch)
+    svc = service(Helper(error=RuntimeError(SECRET_TEXT)))
+    with pytest.raises(RuntimeError):
+        svc.read_pod_log("demo", "p", "c")
+    assert python_calls(svc) == []
+    assert fallbacks() == [{"label": "go:pod-log", "cluster": "fake", "error": "RuntimeError", "strict": True}]
+
+
+@pytest.mark.parametrize("write", REPEATABLE.values(), ids=REPEATABLE)
+def test_a_repeatable_write_is_not_repeated_in_strict_mode(monkeypatch, write):
+    strict(monkeypatch)
+    svc = service(Helper(error=RuntimeError("lost")))
+    with pytest.raises(RuntimeError):
+        write(svc)
+    assert python_calls(svc) == []
+
+
+@pytest.mark.parametrize("write, error", [
+    (lambda s: s.restart("Deployment", "web", "demo"), RuntimeError("lost")),  # fallback=False
+    (lambda s: s.scale("Deployment", "web", "demo", 3), ApiException(status=409)),  # api_raises
+], ids=["no_fallback", "api_raises"])
+def test_a_failure_that_never_falls_back_is_not_recorded(fallbacks, write, error):
+    svc = service(Helper(error=error))
+    with pytest.raises(type(error)):
+        write(svc)
+    assert fallbacks() == []
+
+
+class RejectedLog:
+    """A Pod log process of the helper that answers its first line with an error."""
+
+    def __init__(self):
+        self.stdout = io.BytesIO(b'{"version":1,"id":0,"error":"unsupported"}\n')
+
+    def poll(self):
+        return 1
+
+    def wait(self, **_kwargs):
+        return 1
+
+
+class LogHelper(Helper):
+    def pod_log_stream(self, *_args, fallback=None):
+        return GoLogStream(RejectedLog(), fallback)
+
+
+@pytest.mark.parametrize("helper", [LogHelper(), Helper(error=RuntimeError("lost"))], ids=["late", "at_once"])
+@pytest.mark.parametrize("is_strict", [False, True])
+def test_a_log_stream_fallback(monkeypatch, fallbacks, helper, is_strict):
+    if is_strict:
+        strict(monkeypatch)
+    svc = service(helper)
+    svc._core.read_namespaced_pod_log.return_value.stream.return_value = iter([b"python"])
+    read = lambda: b"".join(svc.open_log_stream("demo", "p").stream(1024))
+    if is_strict:
+        with pytest.raises(RuntimeError):
+            read()
+        assert python_calls(svc) == []
+    else:
+        assert read() == b"python"
+    [entry] = fallbacks()
+    assert (entry["label"], entry["error"]) == ("go:pod-log-stream", "RuntimeError")
+
+
+class Stop:
+    """A watch's stop flag that never sleeps."""
+
+    def __init__(self):
+        self.done, self.waits = False, []
+
+    def is_set(self):
+        return self.done
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        return self.done
+
+
+@pytest.mark.parametrize("is_strict", [False, True])
+def test_a_watch_fallback(monkeypatch, fallbacks, is_strict):
+    if is_strict:
+        strict(monkeypatch)
+    stop, versions = Stop(), []
+
+    class WatchHelper(Helper):
+        def watch(self, *args):
+            versions.append(args[-2])
+            if len(versions) == 1:
+                return {"type": "ADDED", "resourceVersion": "7"}
+            if len(versions) == 2:
+                raise RuntimeError(SECRET_TEXT)
+            return {"type": "MODIFIED", "resourceVersion": "9"}
+
+    class PythonWatch:
+        def stream(self, *_args, **_kwargs):
+            yield {"type": "DELETED", "object": SimpleNamespace(metadata=SimpleNamespace(resource_version="8"))}
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(k8s_client.watch, "Watch", PythonWatch)
+    svc = service(WatchHelper())
+    fn = svc._core.list_node
+    fn.__name__, fn.__self__ = "list_node", svc._core
+    svc._apis["core"] = svc._core
+    fn.return_value.metadata.resource_version = "1"
+    changes = svc.watch_changes_for_view(fn, (), stop)
+    assert [next(changes), next(changes)] == ["ADDED", "MODIFIED" if is_strict else "DELETED"]
+    if is_strict:
+        assert versions == [None, "7", None] and stop.waits == [5] and fn.mock_calls == []
+    else:
+        assert versions == [None, "7"] and len(fn.mock_calls) == 1
+    stop.done = True
+    changes.close()
+    assert [(e["label"], e["error"]) for e in fallbacks()] == [("go:watch", "RuntimeError")]
+
+
+@pytest.mark.parametrize("is_strict", [False, True])
+def test_a_list_that_go_cannot_watch_uses_python(monkeypatch, fallbacks, is_strict):
+    if is_strict:
+        strict(monkeypatch)
+    svc, python = service(Helper()), []
+    monkeypatch.setattr(svc, "watch_changes", lambda *args, **kwargs: python.append(kwargs) or iter(()))
+    svc.watch_changes_for_view(svc._core.something_else, (), Stop())
+    assert python == [{}]
+    assert [e["label"] for e in fallbacks()] == ["go:watch.target"]
+
+
+@pytest.mark.parametrize("error, raised", [(RuntimeError("lost"), prometheus.PrometheusError), (ApiException(status=503), ApiException)],
+                         ids=["helper", "api"])
+def test_a_metrics_source_failure_in_strict_mode(monkeypatch, fallbacks, error, raised):
+    strict(monkeypatch)
+    svc = service(Helper(error=error))
+    monkeypatch.setattr(svc, "_get_text", MagicMock())
+    with pytest.raises(raised):
+        svc._prometheus_get({}, "/api/v1/query", 5)
+    assert svc._get_text.mock_calls == []
+    assert [e["label"] for e in fallbacks()] == ["go:prometheus"]
+
+
+def test_the_overview_pods_fallback(monkeypatch, fallbacks):
+    svc = service(Helper())
+    monkeypatch.setattr(svc, "_cluster_overview_pods", MagicMock(side_effect=RuntimeError("lost")))
+    monkeypatch.setattr(svc, "_overview_pods", MagicMock(return_value=({}, {})))
+    monkeypatch.setattr(svc, "_cluster_overview_events", lambda _namespace: ([], 0, []))
+    monkeypatch.setattr(svc, "_overview_workload_counts", lambda _namespace: {})
+    svc.overview_workloads()
+    assert svc._overview_pods.call_count == 1
+    strict(monkeypatch)
+    with pytest.raises(RuntimeError):
+        svc.overview_workloads()
+    assert svc._overview_pods.call_count == 1
+    assert [e["label"] for e in fallbacks()] == ["go:overview.pods"] * 2
+
+
+@pytest.mark.parametrize("is_strict", [False, True])
+def test_connect_with_an_app_proxy_records_the_gap_and_never_raises_for_it(monkeypatch, fallbacks, is_strict):
+    if is_strict:
+        strict(monkeypatch)
+    for name in ("CoreV1Api", "AuthorizationV1Api"):
+        monkeypatch.setattr(k8s_client.client, name, MagicMock())
+    helper = Helper()
+    svc = KubeService(overview_backend=helper)
+    svc.proxy = "http://proxy.example:3128"
+    monkeypatch.setattr(svc, "_load_kube_config", lambda *_args: None)
+    monkeypatch.setattr(svc, "apply_proxy", lambda *_args: None)
+    svc._connect("fake")
+    assert helper.calls == []
+    assert [(e["label"], e["cluster"], "error" in e) for e in fallbacks()] == [("app-proxy", "fake", False)]
+
+
+@pytest.mark.parametrize("is_strict", [False, True])
+def test_connect_fallbacks(monkeypatch, fallbacks, is_strict):
+    if is_strict:
+        strict(monkeypatch)
+    core, authorization = MagicMock(), MagicMock()
+    monkeypatch.setattr(k8s_client.client, "CoreV1Api", core)
+    monkeypatch.setattr(k8s_client.client, "AuthorizationV1Api", authorization)
+    helper = Helper(error=RuntimeError("lost"))
+    svc = KubeService(overview_backend=helper)
+    monkeypatch.setattr(svc, "_load_kube_config", lambda *_args: None)
+    if is_strict:
+        with pytest.raises(RuntimeError):
+            svc._connect("fake")
+        assert helper.calls == ["discovery"] and core.return_value.mock_calls == authorization.mock_calls == []
+        assert [e["label"] for e in fallbacks()] == ["go:api-discovery"]
+    else:
+        svc._connect("fake")
+        assert helper.calls == ["discovery", "authorization_review"]
+        assert core.return_value.get_api_resources.call_count == 1 and len(authorization.return_value.mock_calls) == 1
+        assert [(e["label"], e["cluster"]) for e in fallbacks()] == [("go:api-discovery", "fake"), ("go:credentials-review", "fake")]
+
+
+def test_a_credentials_review_failure_in_strict_mode(monkeypatch, fallbacks):
+    strict(monkeypatch)
+    authorization = MagicMock()
+    monkeypatch.setattr(k8s_client.client, "CoreV1Api", MagicMock())
+    monkeypatch.setattr(k8s_client.client, "AuthorizationV1Api", authorization)
+
+    class Review(Helper):
+        def discovery(self, *_args):
+            return {}
+
+    svc = KubeService(overview_backend=Review(error=RuntimeError("lost")))
+    monkeypatch.setattr(svc, "_load_kube_config", lambda *_args: None)
+    with pytest.raises(RuntimeError):
+        svc._connect("fake")
+    assert authorization.mock_calls == [] and not svc.is_connected()
+    assert [e["label"] for e in fallbacks()] == ["go:credentials-review"]
+
+
+def test_a_helper_answer_without_the_written_object_is_a_failure(monkeypatch, fallbacks):
+    helper = OverviewBackend("helper")
+    monkeypatch.setattr(helper, "_request", lambda *_args, **_kwargs: {})
+    svc = service(helper)
+    with pytest.raises(KeyError):
+        svc.create("ConfigMap", NAMED)
+    assert python_calls(svc) == [] and fallbacks() == []
+    replace_namespace(svc)
+    assert len(python_calls(svc)) == 1
+    assert [(e["label"], e["error"]) for e in fallbacks()] == [("go:resource.replace", "KeyError")]
+
+
+def test_a_log_stream_closed_before_its_first_line_is_not_a_fallback(fallbacks):
+    svc = service(LogHelper())
+    stream = svc.open_log_stream("demo", "p")
+    stream.close()
+    assert list(stream.stream(1024)) == []
+    assert python_calls(svc) == [] and fallbacks() == []

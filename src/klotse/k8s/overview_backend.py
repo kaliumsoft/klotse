@@ -56,6 +56,7 @@ class GoLogStream:
         self._process = process
         self._fallback = fallback
         self._response = None
+        self._closed = False
         self.connection = SimpleNamespace(sock=_GoLogSocket(self))
 
     def stream(self, amount):
@@ -70,11 +71,13 @@ class GoLogStream:
                 raise _api_error(response, response.get("error", "Pod log request failed"))
             if error := response.get("error"):
                 raise RuntimeError(error)
-        except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError):
+        except (ApiException, OSError, RuntimeError, ValueError, KeyError, AttributeError) as error:
             self._stop_process()
+            if self._closed:  # closed before the first line: nothing failed, and nothing is left to read
+                return
             if self._fallback is None:
                 raise
-            self._response = self._fallback()
+            self._response = self._fallback(error)  # raises `error` instead of answering in strict mode
             yield from self._response.stream(amount)
             return
         while chunk := self._process.stdout.read1(amount):
@@ -83,6 +86,7 @@ class GoLogStream:
             raise RuntimeError("The Go Pod log stream stopped unexpectedly")
 
     def close(self):
+        self._closed = True  # before the process is stopped: the reader then finds its output ended
         if self._response is not None:
             self._response.close()
             return
@@ -202,14 +206,14 @@ class OverviewBackend:
     def patch_secret(self, kubeconfig, context, exec_env, namespace, name, patch):
         response = self._request(kubeconfig, context, namespace, 1, exec_env, resource="secret-patch",
                                  name=name, patch=patch)
-        return response.get("object")
+        return response["object"]
 
     def replace_custom(self, kubeconfig, context, exec_env, group, version, plural,
                        namespaced, namespace, name, manifest):
         response = self._request(kubeconfig, context, namespace, 1, exec_env, resource="custom-replace",
                                  group=group, apiVersion=version, plural=plural, namespaced=namespaced,
                                  name=name, manifest=manifest)
-        return response.get("object")
+        return response["object"]
 
     def create_custom(self, kubeconfig, context, exec_env, group, version, plural,
                       namespaced, namespace, manifest):
@@ -225,12 +229,12 @@ class OverviewBackend:
     def replace_resource(self, kubeconfig, context, exec_env, kind, name, namespace, manifest):
         response = self._request(kubeconfig, context, namespace, 1, exec_env, resource="resource-replace",
                                  kind=kind, name=name, manifest=manifest)
-        return response.get("object")
+        return response["object"]
 
     def create_resource(self, kubeconfig, context, exec_env, kind, namespace, manifest):
         response = self._request(kubeconfig, context, namespace, 1, exec_env, resource="resource-create",
                                  kind=kind, manifest=manifest)
-        return response.get("object")
+        return response["object"]
 
     def apply_resource(self, kubeconfig, context, exec_env, group, version, plural,
                        namespaced, namespace, name, field_manager, manifest, dry_run):

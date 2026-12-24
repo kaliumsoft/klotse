@@ -9,7 +9,9 @@ nodes / pods / events), `api-list` (one paged list call: pages, items, seconds s
 decoding), `plugin` (enrichment, overview and bundled AWS phases, with plugin id, resource kind, count and outcome where applicable),
 `worker` (a background call as the GUI asked for it: `queued` = seconds waiting for a free thread, `seconds` = the call,
 `items` = size of the answer), `gui` (the GUI thread's work on an answer: filling a table) and `total` (submission through callback, with delivery in seconds from worker
-completion to callback entry). Worker and total records share a job_id. Process samples record elapsed seconds, GUI timer lag,
+completion to callback entry) and `go-fallback` (the Go helper did not serve a request and the Python client takes over, or in strict
+mode `KLOTSE_GO_STRICT=1` the request fails: the read or write, the error's type and HTTP status, never its text). Worker and total
+records share a job_id. Process samples record elapsed seconds, GUI timer lag,
 process CPU percent where one full core is 100%, and current resident bytes."""
 import contextlib
 import json

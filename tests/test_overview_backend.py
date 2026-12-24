@@ -706,7 +706,7 @@ def test_go_log_stream_falls_back_when_helper_rejects_the_request():
         def stream(self, _amount):
             yield b"python"
 
-    stream = GoLogStream(Process(), fallback=Fallback)
+    stream = GoLogStream(Process(), fallback=lambda _error: Fallback())
     assert b"".join(stream.stream(1024)) == b"python"
 
 
@@ -797,7 +797,7 @@ def test_the_server_sentence_reaches_the_user(monkeypatch):
 
 
 def test_a_request_over_one_mib_is_sent(monkeypatch):
-    backend, started = fake_backend(monkeypatch, lambda _: {})
+    backend, started = fake_backend(monkeypatch, lambda _: {"object": {}})
     manifest = {"data": {"a": "a" * (2 << 20)}}
     backend.create_resource("", "fake", {}, "ConfigMap", "demo", manifest)
     assert started[0].requests[0]["manifest"] == manifest
