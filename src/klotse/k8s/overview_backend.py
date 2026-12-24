@@ -108,6 +108,7 @@ class OverviewBackend:
         self.executable = executable
         self.slots = Semaphore(TOTAL)
         self._cluster_slots = {}
+        self._proxies = {}
         self._lock = Lock()
         self._write_lock = Lock()
         self._pending = {}
@@ -123,6 +124,15 @@ class OverviewBackend:
             cluster = self._cluster_slots.setdefault(context, Semaphore(PER_CLUSTER))
         with cluster, self.slots:  # always cluster first, so two waiters cannot hold each other's slot
             yield round(time.perf_counter() - began, 3)
+
+    def set_proxy(self, kubeconfig, context, value):
+        """The app's proxy for every later request of this cluster: an address, "direct" for a host that bypasses it, or empty
+        for none (the helper then uses the kubeconfig's proxy-url, else the environment)."""
+        with self._lock:
+            if value:
+                self._proxies[kubeconfig or "", context] = value
+            else:
+                self._proxies.pop((kubeconfig or "", context), None)
 
     def _start(self):
         process = subprocess.Popen(  # nosec B603 - opt-in local developer executable, no shell
@@ -272,10 +282,11 @@ class OverviewBackend:
         return self._request(kubeconfig, context, namespace, 1, exec_env, resource="resource-get",
                              group=group, apiVersion=version, plural=plural, name=name)["object"]
 
-    def discovery(self, kubeconfig, context, exec_env, group="", version=None):
+    def discovery(self, kubeconfig, context, exec_env, group="", version=None, timeout_seconds=0):
+        """`timeout_seconds` (version lists only) is how long the server may take to answer, not counting the sign-in helper."""
         return self._request(kubeconfig, context, None, 1, exec_env,
                              resource="api-groups" if version is None else "api-resources",
-                             group=group, apiVersion=version or "")["object"]
+                             group=group, apiVersion=version or "", timeoutSeconds=timeout_seconds)["object"]
 
     def server_metrics(self, kubeconfig, context, exec_env):
         return self._request(kubeconfig, context, None, 1, exec_env, resource="server-metrics")["text"]
@@ -301,6 +312,7 @@ class OverviewBackend:
             "resource": "pod-log-stream", "name": pod, "container": container or "",
             "streamTailLines": tail, "timestamps": timestamps, "previous": previous,
             "sinceSeconds": since_seconds, "follow": follow,
+            "proxy": self._proxies.get((kubeconfig or "", context), ""),
         }).encode() + b"\n"
         if len(request) >= 1 << 20:
             raise ValueError("The Go Pod log request exceeds its size limit")
@@ -369,6 +381,7 @@ class OverviewBackend:
                 "namespace": namespace or "", "pageSize": page_size, "execEnv": exec_env,
                 "resource": resource,
                 "warningsOnly": warnings_only,
+                "proxy": self._proxies.get((kubeconfig or "", context), ""),
                 **fields,
             }).encode() + b"\n"
             if len(request) >= MAX_REQUEST:

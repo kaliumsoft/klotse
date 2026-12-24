@@ -6,6 +6,7 @@ import io
 import json
 from unittest.mock import Mock
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -863,3 +864,69 @@ def test_go_create_reaches_the_api_server(tmp_path):
             assert 'Server: ConfigMap "bad" is invalid' in describe(str(refused.value))[1]
         finally:
             backend.close()
+
+
+@pytest.mark.skipif(not os.environ.get("KLOTSE_TEST_GO_BACKEND"), reason="build the optional Go backend first")
+def test_go_connects_through_the_app_proxy_and_says_why_a_sign_in_failed(tmp_path, monkeypatch):
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):  # answers as the cluster behind it
+        def log_message(self, *_):
+            pass
+
+        def answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.path)
+            body = json.dumps({"kind": "NamespaceList", "apiVersion": "v1", "metadata": {},
+                               "items": [{"metadata": {"name": "proxied"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = answer
+
+    def kubeconfig(name, server, user):
+        path = tmp_path / name
+        path.write_text(yaml.safe_dump({
+            "apiVersion": "v1", "kind": "Config", "current-context": "fake",
+            "contexts": [{"name": "fake", "context": {"cluster": "fake", "user": "fake"}}],
+            "clusters": [{"name": "fake", "cluster": {"server": server}}], "users": [{"name": "fake", "user": user}],
+        }))
+        return str(path)
+
+    monkeypatch.setenv("KLOTSE_GO_STRICT", "1")
+    backend = OverviewBackend(os.environ["KLOTSE_TEST_GO_BACKEND"])
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            path = kubeconfig("proxied", "http://cluster.invalid", {})
+            service = KubeService(path, overview_backend=backend)
+            service.proxy = f"http://127.0.0.1:{server.server_port}"
+            service.connect("fake")
+            assert service._cluster_overview_namespaces() == ["proxied"]
+            assert seen and all(url.startswith("http://cluster.invalid/") for url in seen)
+            bypassing = KubeService(path, overview_backend=backend)
+            bypassing.proxy, bypassing.no_proxy = service.proxy, ["cluster.invalid"]
+            count = len(seen)
+            with pytest.raises(ConnectionError, match="Cannot reach the API server at http://cluster.invalid"):
+                bypassing.connect("fake")
+            assert len(seen) == count
+            # The helper reads its input, with interactiveMode IfAvailable: it must not get Klotse's request pipe.
+            script = "import sys; sys.stderr.write('token expired, stdin=%r' % sys.stdin.read()); sys.exit(3)"
+            path = kubeconfig("sign-in", "https://127.0.0.1:1", {"exec": {
+                "apiVersion": "client.authentication.k8s.io/v1", "command": sys.executable, "args": ["-c", script],
+                "interactiveMode": "IfAvailable"}})
+            failing = KubeService(path, overview_backend=backend)
+            with pytest.raises(ConnectionError) as failure:
+                failing.connect("fake")
+            text = str(failure.value)
+            assert "failed (exit code 3)" in text and "It said: token expired, stdin=''" in text
+            with pytest.raises(RuntimeError, match="process returned 3. token expired"):
+                list(backend.pod_log_stream(path, "fake", {}, "demo", "p", None, 10, False, False, None, False).stream(1024))
+        finally:
+            backend.close()
+            server.shutdown()
+            thread.join()

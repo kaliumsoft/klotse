@@ -94,6 +94,7 @@ type request struct {
 	Group, APIVersion, Plural, Name string
 	FieldManager                    string
 	LabelSelector, FieldSelector    string
+	Proxy                           string // the app's proxy or "direct"; "" = the kubeconfig's proxy-url, else the environment
 }
 
 type summary struct {
@@ -123,6 +124,7 @@ type response struct {
 	Status          int32              `json:"status,omitempty"`
 	WatchType       string             `json:"watchType,omitempty"`
 	ResourceVersion string             `json:"resourceVersion,omitempty"`
+	call            *attempt
 }
 
 type deleteRoute struct {
@@ -525,6 +527,8 @@ func setAPIError(out *response, err error, message string) {
 	if errors.As(err, &status) {
 		out.Status = status.ErrStatus.Code
 		out.Message = status.ErrStatus.Message
+	} else if text := connectionError(err, out.call); text != "" {
+		out.Error = text
 	}
 }
 
@@ -704,16 +708,18 @@ func streamPodLog(input io.Reader, output *bufio.Writer) int {
 		(req.SinceSeconds != nil && *req.SinceSeconds < 0) {
 		return writeStreamHeader(output, response{Version: protocol, ID: req.ID, Error: "Invalid Go Pod log stream request"})
 	}
-	client, err := newCoreClient(req, 0)
+	call := &attempt{}
+	client, err := newCoreClient(req, 0, call)
 	if err != nil {
 		return writeStreamHeader(output, response{Version: protocol, ID: req.ID, Error: err.Error()})
 	}
 	options := &core.PodLogOptions{Container: req.Container, Previous: req.Previous,
 		Timestamps: req.Timestamps, Follow: req.Follow && !req.Previous, SinceSeconds: req.SinceSeconds,
 		TailLines: req.StreamTailLines}
-	stream, err := client.Pods(req.Namespace).GetLogs(req.Name, options).Stream(context.Background())
+	stream, err := client.Pods(req.Namespace).GetLogs(req.Name, options).Stream(
+		context.WithValue(context.Background(), attemptKey{}, call))
 	if err != nil {
-		out := response{Version: protocol, ID: req.ID}
+		out := response{Version: protocol, ID: req.ID, call: call}
 		setAPIError(&out, err, "Go overview could not open Pod log stream")
 		return writeStreamHeader(output, out)
 	}
@@ -759,7 +765,7 @@ func appendSorted(env []clientapi.ExecEnvVar, added map[string]string) []clienta
 	return env
 }
 
-func newCoreClient(req request, timeout time.Duration) (*coreclient.CoreV1Client, error) {
+func newCoreClient(req request, timeout time.Duration, call *attempt) (*coreclient.CoreV1Client, error) {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	rules.ExplicitPath = req.Kubeconfig
 	loader := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{CurrentContext: req.Context})
@@ -776,10 +782,41 @@ func newCoreClient(req request, timeout time.Duration) (*coreclient.CoreV1Client
 		}
 		cfg.ExecProvider.Env = appendSorted(env, req.ExecEnv)
 	}
-	cfg.Timeout = timeout
-	client, err := coreclient.NewForConfig(cfg)
+	if req.Proxy != "" {
+		if cfg.Proxy, err = proxyFunc(req.Proxy); err != nil {
+			return nil, err
+		}
+	}
+	cfg.UserAgent = rest.DefaultKubernetesUserAgent()
+	cfg.Wrap(func(base http.RoundTripper) http.RoundTripper { return tracked{base} })
+	keyed, err := authProviderConfig(req, cfg)
 	if err != nil {
 		return nil, errors.New("Go overview could not initialize the Kubernetes client")
+	}
+	var transport http.RoundTripper
+	if cfg.Proxy == nil {
+		transport, call.signIn, err = transportFor(keyed)
+	} else {
+		transport, call.signIn, err = proxiedTransport(req, loader, keyed)
+	}
+	var client *coreclient.CoreV1Client
+	if err == nil { // the timeout belongs to this request, the transport may be shared
+		client, err = coreclient.NewForConfigAndClient(cfg, &http.Client{Transport: transport, Timeout: timeout})
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "no Auth Provider found") {
+			return nil, fmt.Errorf("Go overview does not support this kubeconfig sign-in: %w", err)
+		}
+		if reason, found := strings.CutPrefix(err.Error(), "exec plugin: "); found {
+			return nil, errors.New("exec: " + reason)
+		}
+		return nil, errors.New("Go overview could not initialize the Kubernetes client")
+	}
+	if call.signIn != nil {
+		call.mark = call.signIn.total()
+	}
+	if cfg.ExecProvider != nil {
+		call.command = cfg.ExecProvider.Command
 	}
 	return client, nil
 }
@@ -1092,11 +1129,21 @@ func handle(ctx context.Context, req request) response {
 	case "prometheus-get":
 		clientTimeout = time.Duration(req.TimeoutSeconds) * time.Second
 	}
-	client, err := newCoreClient(req, clientTimeout)
+	call := &attempt{}
+	out.call = call
+	// The connect check gives the server this long to answer, not counting the sign-in helper.
+	if (req.Resource == "api-resources" || req.Resource == "authorization-review") && req.TimeoutSeconds > 0 {
+		call.limit = time.Duration(min(req.TimeoutSeconds, 60)) * time.Second
+		if req.Resource == "api-resources" {
+			clientTimeout = 2 * time.Minute
+		}
+	}
+	client, err := newCoreClient(req, clientTimeout, call)
 	if err != nil {
 		out.Error = err.Error()
 		return out
 	}
+	ctx = context.WithValue(ctx, attemptKey{}, call)
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	if req.Resource == "authorization-review" {
@@ -1404,6 +1451,9 @@ func handle(ctx context.Context, req request) response {
 		if req.Resource == "openapi" {
 			path = "/openapi/v3" + path
 			timeout = 60 * time.Second
+		}
+		if call.limit > 0 {
+			timeout = clientTimeout
 		}
 		out.Object, err = rawBody(ctx, client.RESTClient().Get().AbsPath(path).SetHeader("Accept", "application/json").Timeout(timeout))
 		if err == nil && !json.Valid(out.Object) {
