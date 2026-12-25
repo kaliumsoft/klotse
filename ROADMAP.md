@@ -134,6 +134,8 @@ Core Kubernetes reads have moved to Go. Plugin/cloud reads remain behind the Pyt
 Fallbacks from Go to Python are recorded in the timing log, and `KLOTSE_GO_STRICT=1` turns them into errors (offline tests only).
 
 The Go helper connects with the app proxy, with `auth-provider: oidc` kubeconfigs and with the sign-in helper's own error text (offline tests only).
+
+The Go helper reads lists of any total size: it answers in parts, reads a too large page again with a smaller limit and keeps fewer huge problem Pods in the Overview, whose counts stay exact (offline tests only).
 | 52 | Plugin metric sources in Usage history (plugin API 13: `MetricSource`, `metrics()`; **core extension point done**, offline tests only; no bundled plugin uses it yet) | Large | #432 |
 | 53 | AWS CloudWatch metrics for EC2 nodes, attached EBS volumes and ENIs, on the item 52 extension point | Large | #800 |
 

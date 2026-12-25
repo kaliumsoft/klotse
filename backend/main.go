@@ -41,6 +41,14 @@ const (
 	maxRequest        = 8 << 20 // one request line; overview_backend.MAX_REQUEST must match
 )
 
+// Bytes. Variables only so tests can lower them.
+var (
+	maxPage         = 16 << 20            // one list page body; a larger one is read again with half the limit
+	maxUnsplitPage  = maxResponse - 1<<20 // a page of a server that ignores `limit`; the rest is room for the envelope
+	listPart        = 8 << 20             // a list answer stops growing here and carries `continue`
+	maxProblemBytes = 12 << 20            // the Pods one problem bucket of the summary keeps
+)
+
 type request struct {
 	SinglePage                      bool
 	MaxItems                        int
@@ -98,22 +106,23 @@ type request struct {
 }
 
 type summary struct {
-	Counts     map[string]int        `json:"counts"`
-	Problems   map[string][]core.Pod `json:"problems"`
-	Namespaces map[string]int        `json:"namespaces"`
-	Nodes      map[string]int        `json:"nodes"`
-	Pages      int                   `json:"pages"`
+	Counts     map[string]int               `json:"counts"`
+	Problems   map[string][]json.RawMessage `json:"problems"`
+	Namespaces map[string]int               `json:"namespaces"`
+	Nodes      map[string]int               `json:"nodes"`
+	Pages      int                          `json:"pages"`
 }
 
 type response struct {
 	Continue        string             `json:"continue,omitempty"`
+	PageSize        int64              `json:"pageSize,omitempty"` // the reduced page size, for the request that continues
 	Text            *string            `json:"text,omitempty"`
 	Log             *[]byte            `json:"log,omitempty"`
 	Version         int                `json:"version"`
 	ID              int                `json:"id"`
 	Summary         *summary           `json:"summary,omitempty"`
 	Namespaces      *[]string          `json:"namespaces,omitempty"`
-	Nodes           *[]core.Node       `json:"nodes,omitempty"`
+	Nodes           *[]json.RawMessage `json:"nodes,omitempty"`
 	Events          *eventSummary      `json:"events,omitempty"`
 	Metrics         json.RawMessage    `json:"metrics,omitempty"`
 	Workloads       map[string]int     `json:"workloads,omitempty"`
@@ -233,11 +242,12 @@ func podBucket(pod *core.Pod) string {
 func summarize(ctx context.Context, pods coreclient.PodInterface, pageSize int64) (*summary, error) {
 	out := &summary{
 		Counts:     map[string]int{"pods": 0, "running": 0, "pending": 0, "failed": 0},
-		Problems:   map[string][]core.Pod{"pending": {}, "failed": {}},
+		Problems:   map[string][]json.RawMessage{"pending": {}, "failed": {}},
 		Namespaces: make(map[string]int),
 		Nodes:      make(map[string]int),
 	}
 	options := meta.ListOptions{Limit: pageSize}
+	keptBytes := make(map[string]int)
 	for {
 		page, err := pods.List(ctx, options)
 		if err != nil {
@@ -254,8 +264,16 @@ func summarize(ctx context.Context, pods coreclient.PodInterface, pageSize int64
 			if bucket != "done" {
 				out.Counts[bucket]++
 			}
+			// The counts stay exact; huge Pods only mean that fewer of them are listed.
 			if kept, ok := out.Problems[bucket]; ok && len(kept) < maxProblems {
-				out.Problems[bucket] = append(kept, pod)
+				data, err := json.Marshal(&pod)
+				if err != nil {
+					return nil, err
+				}
+				if keptBytes[bucket]+len(data) <= maxProblemBytes {
+					keptBytes[bucket] += len(data)
+					out.Problems[bucket] = append(kept, data)
+				}
 			}
 		}
 		if page.Continue == "" {
@@ -401,15 +419,16 @@ func resourcePath(req request) string {
 	return path + "/" + req.Plural
 }
 
-func listResources(ctx context.Context, client *coreclient.CoreV1Client, req request, continuation *string) (*[]json.RawMessage, error) {
-	path := resourcePath(req)
-	items := make([]json.RawMessage, 0)
-	size := 0
-	next := req.Continue
+// listPage reads one page of a list, at most maxPage bytes. A larger one is asked for again with the same token and half
+// the items, and `limit` stays reduced for the caller's next page; `out` reports it for the request that continues. A server that ignores `limit` (some aggregated APIs) is
+// not asked a third time: its answer is passed on if it still fits into a response.
+func listPage(ctx context.Context, client *coreclient.CoreV1Client, req request, next string, limit *int64,
+	prepare func(*rest.Request), out *response) ([]byte, error) {
+	tooLarge := errors.New("resource list exceeds the Go response limit")
 	for {
-		query := client.RESTClient().Get().AbsPath(path).Param("limit", strconv.FormatInt(req.PageSize, 10))
-		if req.MetadataOnly {
-			query.SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1")
+		query := client.RESTClient().Get().AbsPath(resourcePath(req)).Param("limit", strconv.FormatInt(*limit, 10))
+		if prepare != nil {
+			prepare(query)
 		}
 		for key, value := range map[string]string{
 			"continue": next, "labelSelector": req.LabelSelector, "fieldSelector": req.FieldSelector,
@@ -419,12 +438,43 @@ func listResources(ctx context.Context, client *coreclient.CoreV1Client, req req
 			}
 		}
 		data, err := rawBody(ctx, query)
-		if err != nil {
+		if err != nil || len(data) <= maxPage {
+			return data, err
+		}
+		var page struct{ Items, Rows []json.RawMessage } // a list or a Table
+		if err := json.Unmarshal(data, &page); err != nil {
 			return nil, err
 		}
-		size += len(data)
-		if size > 16<<20 {
-			return nil, errors.New("resource list exceeds the Go response limit")
+		count := int64(len(page.Items) + len(page.Rows))
+		if count > *limit { // more than asked for: the server ignores `limit`
+			if len(data) <= maxUnsplitPage {
+				return data, nil
+			}
+			return nil, tooLarge
+		}
+		if count <= 1 {
+			return nil, tooLarge
+		}
+		*limit = count / 2 // from the count: a page shorter than the limit would not shrink otherwise
+		out.PageSize = *limit
+	}
+}
+
+// listResources answers in parts: past listPart it returns what it has, with the token the caller continues from.
+func listResources(ctx context.Context, client *coreclient.CoreV1Client, req request, out *response) (*[]json.RawMessage, error) {
+	items := make([]json.RawMessage, 0)
+	size := 0
+	next, limit := req.Continue, req.PageSize
+	var prepare func(*rest.Request)
+	if req.MetadataOnly {
+		prepare = func(query *rest.Request) {
+			query.SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1")
+		}
+	}
+	for {
+		data, err := listPage(ctx, client, req, next, &limit, prepare, out)
+		if err != nil {
+			return nil, err
 		}
 		var page struct {
 			Metadata meta.ListMeta     `json:"metadata"`
@@ -433,33 +483,37 @@ func listResources(ctx context.Context, client *coreclient.CoreV1Client, req req
 		if err := json.Unmarshal(data, &page); err != nil {
 			return nil, err
 		}
-		if req.MetadataOnly {
-			for _, item := range page.Items {
+		for _, item := range page.Items {
+			if req.MetadataOnly {
 				var metadata struct {
 					Metadata json.RawMessage `json:"metadata"`
 				}
 				if err := json.Unmarshal(item, &metadata); err != nil {
 					return nil, err
 				}
-				cleaned, err := json.Marshal(metadata)
-				if err != nil {
+				if item, err = json.Marshal(metadata); err != nil {
 					return nil, err
 				}
-				items = append(items, cleaned)
+			} else if req.Resource == "nodes" {
+				var node core.Node
+				if err := json.Unmarshal(item, &node); err != nil {
+					return nil, err
+				}
+				node.ManagedFields = nil // Overview node rows use typed fields only.
+				if item, err = json.Marshal(&node); err != nil {
+					return nil, err
+				}
 			}
-		} else {
-			items = append(items, page.Items...)
+			items = append(items, item)
+			size += len(item)
 		}
 		if req.MaxItems > 0 && len(items) >= req.MaxItems {
 			items = items[:req.MaxItems]
 			return &items, nil
 		}
 		next = page.Metadata.Continue
-		if req.SinglePage {
-			*continuation = next
-			return &items, nil
-		}
-		if next == "" {
+		if req.SinglePage || next == "" || size > listPart {
+			out.Continue = next
 			return &items, nil
 		}
 	}
@@ -1401,25 +1455,8 @@ func handle(ctx context.Context, req request) response {
 		}
 	} else if req.Resource == "nodes" {
 		resource = "Nodes"
-		nodes := make([]core.Node, 0)
-		options := meta.ListOptions{Limit: req.PageSize}
-		for {
-			page, listErr := client.Nodes().List(ctx, options)
-			if listErr != nil {
-				err = listErr
-				break
-			}
-			for i := range page.Items {
-				// Overview node rows use typed fields only.
-				page.Items[i].ManagedFields = nil
-			}
-			nodes = append(nodes, page.Items...)
-			if page.Continue == "" {
-				out.Nodes = &nodes
-				break
-			}
-			options.Continue = page.Continue
-		}
+		req.Namespace, req.APIVersion, req.Plural = "", "v1", "nodes"
+		out.Nodes, err = listResources(ctx, client, req, &out)
 	} else if req.Resource == "events" {
 		resource = "Events"
 		out.Events, err = summarizeEvents(ctx, client.Events(req.Namespace), req)
@@ -1463,16 +1500,8 @@ func handle(ctx context.Context, req request) response {
 	} else if req.Resource == "pod-page" {
 		resource = "Pod page"
 		req.APIVersion, req.Plural = "v1", "pods"
-		query := client.RESTClient().Get().AbsPath(resourcePath(req)).
-			Param("limit", strconv.FormatInt(req.PageSize, 10))
-		for key, value := range map[string]string{
-			"continue": req.Continue, "labelSelector": req.LabelSelector, "fieldSelector": req.FieldSelector,
-		} {
-			if value != "" {
-				query.Param(key, value)
-			}
-		}
-		out.Object, err = rawBody(ctx, query)
+		limit := req.PageSize
+		out.Object, err = listPage(ctx, client, req, req.Continue, &limit, nil, &out)
 		if err == nil && !json.Valid(out.Object) {
 			out.Object = nil
 			err = errors.New("invalid Pod page JSON")
@@ -1482,18 +1511,12 @@ func handle(ctx context.Context, req request) response {
 		out.Log, err = podLog(ctx, client, req)
 	} else if req.Resource == "resource-table" {
 		resource = "Resource table"
-		query := client.RESTClient().Get().AbsPath(resourcePath(req)).
-			SetHeader("Accept", "application/json;as=Table;g=meta.k8s.io;v=v1").
-			Param("includeObject", "Metadata").Param("limit", strconv.FormatInt(req.PageSize, 10))
-		for key, value := range map[string]string{
-			"continue": req.Continue, "labelSelector": req.LabelSelector, "fieldSelector": req.FieldSelector,
-		} {
-			if value != "" {
-				query.Param(key, value)
-			}
-		}
+		limit := req.PageSize
 		var data []byte
-		data, err = rawBody(ctx, query.Timeout(60*time.Second))
+		data, err = listPage(ctx, client, req, req.Continue, &limit, func(query *rest.Request) {
+			query.SetHeader("Accept", "application/json;as=Table;g=meta.k8s.io;v=v1").
+				Param("includeObject", "Metadata").Timeout(60 * time.Second)
+		}, &out)
 		if err == nil {
 			var table struct {
 				Kind     string          `json:"kind"`
@@ -1524,7 +1547,7 @@ func handle(ctx context.Context, req request) response {
 			Timeout(timeout))
 	} else if req.Resource == "resource-list" {
 		resource = "Resources"
-		out.Items, err = listResources(ctx, client, req, &out.Continue)
+		out.Items, err = listResources(ctx, client, req, &out)
 	} else if req.Resource == "workloads" {
 		resource = "Workloads"
 		out.Workloads, err = workloadCounts(ctx, client, req)
