@@ -1,8 +1,5 @@
-# Builds the Windows and macOS packages. On pull requests it runs only for a release PR (branch release/vX.Y.Z, see
-# release.yml), so the packages are proven before the version is tagged; other PRs skip it. Run it by hand
-# (Actions -> Package -> Run workflow) to get the files as
-# downloadable artifacts, or push a version tag (git tag v0.1.0 && git push origin v0.1.0) to also create a DRAFT
-# release with the files attached. A draft is not public until you publish it.
+# Windows builds run on release PRs, manual dispatches and version tags.
+# Version tags also build both macOS packages and create a draft release.
 name: Package
 
 on:
@@ -52,7 +49,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')
+    if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
