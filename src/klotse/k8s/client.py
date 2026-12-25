@@ -1968,6 +1968,9 @@ class KubeService:
         # big-cluster mode asks the server for Warning events only (a cluster with ~8,000 events took ~5 s to list); the recent
         # list then shows the newest warnings, not every type
         selector = {"field_selector": "type=Warning"} if self.big else {}
+        if (go := self._go_read("events", namespace, selector.get("field_selector", ""))) is not None:
+            return ([mapper(e) for e in self._decode(go["recent"], "CoreV1Event")], go["count"],
+                    [mapper(e, lazy=True) for e in self._decode(go["warnings"], "CoreV1Event")])
         for seq, event in enumerate(self._resource_items("events", namespace, **selector)):
             ts = event.last_timestamp or event.event_time or event.metadata.creation_timestamp or MIN_TS
             keep_newest(recent, 25, ts, seq, event)
@@ -2015,6 +2018,10 @@ class KubeService:
             counted = self._overview_pods_by_phase(namespace)
             if counted is not None:
                 return (*counted, None) if include_namespace_counts else counted
+        if (go := self._go_read("pods", namespace)) is not None:
+            result = (go["counts"], {b: [map_pod(p) for p in self._decode(pods, "V1Pod")] for b, pods in go["problems"].items()})
+            counted = {"namespaces": go["namespaces"], "nodes": go["nodes"]}
+            return (*result, counted) if include_namespace_counts else result
         api = self._core
         items = (self._iter_list(api.list_namespaced_pod, namespace) if namespace
                  else self._iter_list(api.list_pod_for_all_namespaces))
@@ -2043,28 +2050,26 @@ class KubeService:
         backend = self.overview_backend
         if backend is None:
             return self._overview_pods(include_namespace_counts=True)
-        with backend.slots:
-            # The existing large-cluster phase shortcut and application proxy keep their Python paths.
-            if not backend.executable or self.proxy:
-                return self._overview_pods(include_namespace_counts=True)
-            if self.big:
-                counted = self._overview_pods_by_phase()
-                if counted is not None:
-                    return (*counted, None)
-            with timings.timed("api-list", "go:overview.pods", cluster=self._overview_context) as extra:
-                result = backend.summary(self.kubeconfig, self._overview_context, None, self.page_size, self._overview_exec_env)
-                extra.update(pages=result["pages"], items=result["counts"]["pods"])
-            deserialize = self._api_client.deserialize
-            json_response = "content_type" in inspect.signature(deserialize).parameters
+        with backend.slots:  # both backend modes share this limit, so a comparison measures the process, not the scheduling
+            return self._overview_pods(include_namespace_counts=True)
 
-            def problem_row(pod):
-                data = json.dumps(pod)
-                decoded = (deserialize(data, "V1Pod", "application/json") if json_response
-                           else deserialize(SimpleNamespace(data=data), "V1Pod"))
-                return map_pod(decoded)
+    def _go_read(self, op, namespace=None, field_selector=""):
+        """The opt-in Go child's scan, or None when it does not apply (Python mode, or the app proxy, which only Python honours)."""
+        backend = self.overview_backend
+        if backend is None or not backend.executable or self.proxy:
+            return None
+        with timings.timed("api-list", f"go:overview.{op}", cluster=self._overview_context) as extra:
+            result = backend.read(op, self.kubeconfig, self._overview_context, namespace, self.page_size,
+                                  self._overview_exec_env, field_selector)
+            extra.update(pages=result["pages"])
+        return result
 
-            lists = {bucket: [problem_row(pod) for pod in problems] for bucket, problems in result["problems"].items()}
-            return result["counts"], lists, {"namespaces": result["namespaces"], "nodes": result["nodes"]}
+    def _decode(self, items, kind):
+        """Objects the Go child sent as JSON, as the Kubernetes client's models."""
+        deserialize = self._api_client.deserialize
+        json_response = "content_type" in inspect.signature(deserialize).parameters
+        return [deserialize(data, kind, "application/json") if json_response
+                else deserialize(SimpleNamespace(data=data), kind) for data in map(json.dumps, items)]
 
     def overview_cluster(self):
         # The five reads are independent and each is mostly waiting for the API server, so they run side by side: on a large

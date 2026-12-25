@@ -30,6 +30,14 @@ def test_go_overview_matches_python_across_pages(tmp_path):
             "status": status,
         }
 
+    def event(name, kind, at):
+        return {"metadata": {"name": name, "namespace": "demo", "uid": name}, "type": kind, "reason": "Test",
+                "involvedObject": {"kind": "Pod", "name": name}, "message": name, "count": 1,
+                "lastTimestamp": f"2026-01-01T00:00:{at:02d}Z"}
+
+    # 30 events across two pages with repeated times: the Go heap must keep the same 25 and order ties like Python
+    events = [event(f"e{i}", "Warning" if i % 3 else "Normal", i % 7) for i in range(30)]
+
     class API(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -41,7 +49,14 @@ def test_go_overview_matches_python_across_pages(tmp_path):
             if path.path == "/api/v1/namespaces/denied/pods":
                 status = 403
                 payload = {"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "Forbidden", "code": status}
-            elif path.path == "/api/v1/pods":
+            elif path.path in ("/api/v1/events", "/api/v1/namespaces/demo/events"):
+                second = options.get("continue") == ["two"]
+                items = events[15:] if second else events[:15]
+                if options.get("fieldSelector") == ["type=Warning"]:
+                    items = [e for e in items if e["type"] == "Warning"]
+                payload = {"kind": "EventList", "apiVersion": "v1", "metadata": {} if second else {"continue": "two"},
+                           "items": items}
+            elif path.path in ("/api/v1/pods", "/api/v1/namespaces/demo/pods"):
                 second = options.get("continue") == ["two"]
                 payload = {
                     "kind": "PodList", "apiVersion": "v1", "metadata": {} if second else {"continue": "two"},
@@ -73,7 +88,11 @@ def test_go_overview_matches_python_across_pages(tmp_path):
             service = KubeService(str(kubeconfig))
             service._api_client = client.ApiClient(cfg)
             service._core = client.CoreV1Api(service._api_client)
+            service._apis = {"core": service._core}
             expected = service._overview_pods(include_namespace_counts=True)
+            expected_events = {big: (setattr(service, "big", big), service._overview_events())[1] for big in (False, True)}
+            expected_scoped = service._overview_pods("demo")
+            service.big = False
             service.overview_backend = backend
             service._overview_context = "fake"
             service._overview_exec_env = {}
@@ -85,8 +104,22 @@ def test_go_overview_matches_python_across_pages(tmp_path):
                 for bucket, name in (("pending", "wait"), ("failed", "bad")):
                     assert problems[bucket][0].name == expected[1][bucket][0].name == name
                     assert problems[bucket][0].raw["metadata"]["uid"] == name
+            def names(result):
+                recent, count, warnings = result
+                return [r.name for r in recent], count, [r.name for r in warnings], [r.ts for r in recent]
+
+            for big in (False, True):  # big-cluster mode asks the server for Warning events only
+                service.big = big
+                assert names(service._overview_events()) == names(expected_events[big])
+                assert names(service._overview_events("demo")) == names(expected_events[big])
+            service.big = False
+            recent, _, warnings = service._overview_events()
+            assert recent[0].message and warnings[0].raw["metadata"]["uid"] == warnings[0].name
+            counts, problems = service._overview_pods("demo")
+            assert counts == expected_scoped[0]
+            assert [p.name for p in problems["failed"]] == [p.name for p in expected_scoped[1]["failed"]]
             with pytest.raises(client.ApiException) as denied:
-                backend.summary(str(kubeconfig), "fake", "denied", 500, {})
+                backend.read("pods", str(kubeconfig), "fake", "denied", 500, {})
             assert denied.value.status == 403
             backend.close()
             with pytest.raises(RuntimeError, match="unavailable"):

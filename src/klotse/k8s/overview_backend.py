@@ -49,7 +49,8 @@ class OverviewBackend:
             process.stdout.close()
             process.stdin.close()
 
-    def summary(self, kubeconfig, context, namespace, page_size, exec_env):
+    def read(self, op, kubeconfig, context, namespace, page_size, exec_env, field_selector=""):
+        """One scan in the child: op "pods" or "events"; returns its result dict or raises like the Kubernetes client."""
         pending = Future()
         with self._lock:
             if self._closed:
@@ -57,7 +58,7 @@ class OverviewBackend:
             process = self._process or self._start()
             request_id = next(self._ids)
             request = json.dumps({
-                "version": 1, "id": request_id, "kubeconfig": kubeconfig or "", "context": context,
+                "version": 1, "id": request_id, "op": op, "fieldSelector": field_selector or "", "kubeconfig": kubeconfig or "", "context": context,
                 "namespace": namespace or "", "pageSize": page_size, "execEnv": exec_env,
             }).encode() + b"\n"
             if len(request) >= 1 << 20:
@@ -81,7 +82,7 @@ class OverviewBackend:
             raise ApiException(status=status, reason=response["error"])
         if error := response.get("error"):
             raise RuntimeError(error)
-        return response["summary"]
+        return response["result"]
 
     def close(self):
         with self._lock:
