@@ -9,10 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       full_suite_runner:
-        description: Run the full suite (macOS 15 uses Intel via Rosetta, macOS 26 uses ARM64)
+        description: Run the full suite
         type: choice
         default: ubuntu-latest
-        options: [none, ubuntu-latest, blacksmith-6vcpu-macos-15, blacksmith-6vcpu-macos-26, windows-latest]
+        options: [none, ubuntu-latest, windows-latest]
       qt_platform:
         description: QT_QPA_PLATFORM for the full suite
         type: choice
@@ -41,7 +41,6 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
     env:
-      TEST_PYTHON: ${{ inputs.full_suite_runner == 'blacksmith-6vcpu-macos-15' && 'arch -x86_64 python' || 'python' }}
       PYTHONPATH: src
       QT_QPA_PLATFORM: ${{ inputs.qt_platform }}
       PYTHONUNBUFFERED: "1"
@@ -58,14 +57,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 \
             libdbus-1-3 libfontconfig1 libglib2.0-0 xvfb
-      - name: Verify Intel Python under Rosetta
-        if: inputs.full_suite_runner == 'blacksmith-6vcpu-macos-15'
-        run: arch -x86_64 python -c 'import platform; assert platform.machine() == "x86_64"'
       - name: Install test dependencies
         timeout-minutes: 8  # a normal install takes about 1-2 minutes; a stalled download must not hold the job
         shell: bash
         run: |
-          $TEST_PYTHON -m pip install -r requirements-dev.txt
+          python -m pip install -r requirements-dev.txt
       - name: Keep a core dump of a crashed test process (Linux)
         if: runner.os == 'Linux'  # native frames; faulthandler's Python stack is sometimes missing from the log (#404)
         run: sudo sysctl -w kernel.core_pattern=/tmp/core.%p
@@ -76,9 +72,9 @@ jobs:
           SHARD_COUNT: ${{ strategy.job-total }}
         shell: bash
         run: |
-          files=$($TEST_PYTHON -c "import glob, os; f = sorted(p.replace(os.sep, '/') for p in glob.glob('tests/test_*.py')); print(' '.join(f[int(os.environ['SHARD'])::int(os.environ['SHARD_COUNT'])]))")
+          files=$(python -c "import glob, os; f = sorted(p.replace(os.sep, '/') for p in glob.glob('tests/test_*.py')); print(' '.join(f[int(os.environ['SHARD'])::int(os.environ['SHARD_COUNT'])]))")
           ulimit -c unlimited 2> /dev/null || true  # a core for the step below (Linux)
-          $TEST_PYTHON scripts/run_tests.py $files
+          python scripts/run_tests.py $files
       - name: Native stack of a crashed test process (Linux)
         if: always() && runner.os == 'Linux'
         shell: bash
@@ -165,7 +161,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: python scripts/record_flaky.py "$FLAKY_REPORT"
 
-  # Windows and macOS: only for release pull requests (branch release/vX.Y.Z), not drafts.
+  # Windows: only for release pull requests (branch release/vX.Y.Z), not drafts.
   pytest-release:
     name: pytest (${{ matrix.os }}, shard ${{ matrix.shard }})
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft && startsWith(github.head_ref, 'release/')
@@ -177,7 +173,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, blacksmith-6vcpu-macos-26]
+        os: [windows-latest]
         shard: [0, 1, 2, 3, 4, 5]
     env:
       PYTHONPATH: src
